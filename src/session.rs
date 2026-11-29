@@ -132,7 +132,7 @@ impl TerminalSession {
 
         ensure_tmux_server_defaults(socket);
 
-        let status = Command::new("tmux")
+        let status = tmux_command()
             .args([
                 "-L",
                 socket,
@@ -223,12 +223,20 @@ impl TerminalSession {
         tmux_socket: Option<String>,
         tmux_session: Option<String>,
         fallback_cwd: PathBuf,
-        cmd: CommandBuilder,
+        mut cmd: CommandBuilder,
         cols: u16,
         rows: u16,
         ring_capacity: usize,
         initial_seed: Option<Bytes>,
     ) -> Result<Arc<Self>> {
+        // Minimal-supervisor safety: when the server itself runs under systemd or
+        // another supervisor that does not export session env, HOME may be unset,
+        // which breaks `bash -l` profiles (e.g. `. "$HOME/.cargo/env"` ->
+        // `bash: /.cargo/env: No such file or directory`). Fall back to the
+        // session cwd, which itself already defaults to the user home.
+        if std::env::var_os("HOME").map_or(true, |v| v.is_empty()) {
+            cmd.env("HOME", &fallback_cwd);
+        }
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -360,7 +368,7 @@ impl TerminalSession {
             let clean: String = trimmed.chars().take(48).collect();
             *self.name.write().unwrap() = clean.clone();
             if let (Some(sock), Some(tname)) = (&self.tmux_socket, &self.tmux_session) {
-                let _ = Command::new("tmux")
+                let _ = tmux_command()
                     .args(["-L", sock, "set-option", "-t", tname, "@oterm_name", &clean])
                     .status();
             }
@@ -493,7 +501,7 @@ impl TerminalSession {
 
     pub fn kill(&self) {
         if let (Some(sock), Some(tname)) = (&self.tmux_socket, &self.tmux_session) {
-            let _ = Command::new("tmux")
+            let _ = tmux_command()
                 .args(["-L", sock, "kill-session", "-t", tname])
                 .status();
         }
@@ -551,7 +559,7 @@ impl SessionManager {
         let Some(ref sock) = self.tmux_socket else {
             return;
         };
-        let output = match Command::new("tmux")
+        let output = match tmux_command()
             .args([
                 "-L",
                 sock,
@@ -724,7 +732,7 @@ fn now_ms() -> u64 {
 }
 
 fn is_tmux_available() -> bool {
-    Command::new("tmux")
+    tmux_command()
         .arg("-V")
         .output()
         .map(|o| o.status.success())
@@ -736,13 +744,13 @@ fn shell_escape(s: &str) -> String {
 }
 
 fn ensure_tmux_server_defaults(socket: &str) {
-    let _ = Command::new("tmux")
+    let _ = tmux_command()
         .args(["-L", socket, "start-server"])
         .status();
-    let _ = Command::new("tmux")
+    let _ = tmux_command()
         .args(["-L", socket, "set-option", "-g", "history-limit", "100000"])
         .status();
-    let _ = Command::new("tmux")
+    let _ = tmux_command()
         .args([
             "-L",
             socket,
@@ -769,11 +777,11 @@ fn configure_tmux_session(
         ("set-clipboard", "on"),
     ];
     for (k, v) in server_opts {
-        let _ = Command::new("tmux")
+        let _ = tmux_command()
             .args(["-L", socket, "set-option", "-sg", k, v])
             .status();
     }
-    let _ = Command::new("tmux")
+    let _ = tmux_command()
         .args(["-L", socket, "set-option", "-g", "history-limit", "100000"])
         .status();
 
@@ -788,7 +796,7 @@ fn configure_tmux_session(
         ("@oterm_created_ms", &created_str),
     ];
     for (k, v) in session_opts {
-        let _ = Command::new("tmux")
+        let _ = tmux_command()
             .args(["-L", socket, "set-option", "-t", tmux_name, k, v])
             .status();
     }
@@ -799,7 +807,7 @@ fn capture_tmux_pane_history(socket: &str, tmux_name: &str) -> Option<Bytes> {
 }
 
 fn capture_tmux_pane_snapshot(socket: &str, tmux_name: &str, max_history: usize) -> Option<Bytes> {
-    let meta = Command::new("tmux")
+    let meta = tmux_command()
         .args([
             "-L",
             socket,
@@ -834,7 +842,7 @@ fn capture_tmux_pane_snapshot(socket: &str, tmux_name: &str, max_history: usize)
         format!("-{max_history}")
     };
 
-    let out = Command::new("tmux")
+    let out = tmux_command()
         .args([
             "-L",
             socket,
@@ -890,7 +898,7 @@ fn capture_tmux_pane_snapshot(socket: &str, tmux_name: &str, max_history: usize)
 }
 
 fn inspect_tmux_context(socket: &str, tmux_name: &str) -> Option<SessionContext> {
-    let out = Command::new("tmux")
+    let out = tmux_command()
         .args([
             "-L",
             socket,
@@ -980,4 +988,35 @@ fn check_tty_echo(tty_path: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// Best-effort home directory for the current uid, without external crates.
+fn passwd_home() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() >= 6 && fields[2].parse::<u32>().ok() == Some(uid) && !fields[5].is_empty() {
+            return Some(PathBuf::from(fields[5]));
+        }
+    }
+    None
+}
+
+/// Build a `tmux` command with a guaranteed-sane environment.
+///
+/// Supervisors (systemd, CI containers) may run oterm without HOME. The tmux
+/// server inherits the environment of the client that first started it and
+/// hands it to every pane shell, so a HOME-less client yields `bash -l` panes
+/// with an empty `$HOME` (breaks profile scripts like `. "$HOME/.cargo/env"`).
+fn tmux_command() -> Command {
+    let mut c = Command::new("tmux");
+    c.env("TERM", "xterm-256color");
+    c.env("COLORTERM", "truecolor");
+    if std::env::var_os("HOME").map_or(true, |v| v.is_empty()) {
+        let home = passwd_home().unwrap_or_else(|| PathBuf::from("/root"));
+        c.env("HOME", home);
+    }
+    c
 }
