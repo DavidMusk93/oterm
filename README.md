@@ -40,7 +40,7 @@ cd web && npm install && npm run build && cd ..
 cargo build --release
 
 # 3. Initialize server-side TOTP secret (scan QR with Authenticator / 1Password)
-./target/release/oterm otp init --secret-path /etc/oterm/totp.secret --account xyz69.top
+./target/release/oterm otp init --secret-path /etc/oterm/totp.secret --account "$HOSTNAME"
 
 # 4. Run server
 ./target/release/oterm serve --bind 127.0.0.1:8782 --base-path /oterm --auth-ttl 300
@@ -49,7 +49,7 @@ cargo build --release
 ## CLI Reference
 
 ```bash
-oterm otp init   [--secret-path /etc/oterm/totp.secret] [--issuer oterm] [--account xyz69.top] [--force]
+oterm otp init   [--secret-path /etc/oterm/totp.secret] [--issuer oterm] [--account "$HOSTNAME"] [--force]
 oterm otp show   [--secret-path /etc/oterm/totp.secret]
 oterm otp verify <6-digit-code> [--secret-path /etc/oterm/totp.secret]
 oterm serve      [--bind 127.0.0.1:8782] [--base-path /oterm] [--auth-ttl 300] [--ring-buffer-bytes 4194304]

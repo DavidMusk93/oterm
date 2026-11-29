@@ -4,11 +4,15 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+Environment=HOME=/root
+Environment=TERM=xterm-256color
+# otpauth label falls back to the machine hostname when unset
+#Environment=OTERM_ACCOUNT=terminal.example.com
 Type=simple
 User=root
 WorkingDirectory=/root
 Environment=RUST_LOG=oterm=info
-ExecStart=/usr/local/bin/oterm serve --bind 127.0.0.1:8782 --base-path /oterm --secret-path /etc/oterm/totp.secret --auth-ttl 1800 --ring-buffer-bytes 104857600 --account xyz69.top
+ExecStart=/usr/local/bin/oterm serve --bind 127.0.0.1:8782 --base-path /oterm --secret-path /etc/oterm/totp.secret --auth-ttl 1800 --ring-buffer-bytes 104857600
 KillMode=process
 Restart=always
 RestartSec=2
