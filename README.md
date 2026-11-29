@@ -18,7 +18,7 @@ A state-of-the-art, single-binary Rust web terminal with **server-bound TOTP aut
 ## Key Features
 
 - **Server-Side OTP Binding Only**: TOTP secret is generated and stored exclusively on the server (`0600`) via `oterm otp init`. There is no web enrollment endpoint.
-- **5-Minute Sliding Idle Lock, Zero PTY Disruption**: User operations (terminal input, UI clicks/scrolling/touch/search, tab actions) automatically renew the 5-minute lock timer (`--auth-ttl 300`), while passive heartbeats (`PING`) and PTY output (`ACK`) do not prevent idle locking. After 5 minutes of inactivity, the server sends an `AUTH_LOCK` frame and closes the WebSocket (`4401`). The browser displays a glassmorphism OTP unlock overlay **without clearing the terminal canvas**, while the server keeps all PTYs alive and buffers output into the 4 MiB ring buffer. Re-entering OTP resumes seamlessly from the exact `last_seq` byte offset.
+- **5-Minute Sliding Idle Lock, Zero PTY Disruption**: User operations (terminal input, UI clicks/scrolling/touch/search, tab actions) automatically renew the 5-minute lock timer (`--auth-ttl 1800`), while passive heartbeats (`PING`) and PTY output (`ACK`) do not prevent idle locking. After 5 minutes of inactivity, the server sends an `AUTH_LOCK` frame and closes the WebSocket (`4401`). The browser displays a glassmorphism OTP unlock overlay **without clearing the terminal canvas**, while the server keeps all PTYs alive and buffers output into the 4 MiB ring buffer. Re-entering OTP resumes seamlessly from the exact `last_seq` byte offset.
 - **Binary Multiplexed Wire Protocol**:
   - `0x01 INPUT` / `0x02 RESIZE` / `0x03 ACK` / `0x04 PING` / `0x05 ATTACH` / `0x06 ACTIVITY`
   - `0x11 OUTPUT` / `0x12 SNAPSHOT` / `0x13 PONG` / `0x14 SESSION` / `0x15 AUTH_LOCK` / `0x16 ERROR`
@@ -43,7 +43,7 @@ cargo build --release
 ./target/release/oterm otp init --secret-path /etc/oterm/totp.secret --account "$HOSTNAME"
 
 # 4. Run server
-./target/release/oterm serve --bind 127.0.0.1:8782 --base-path /oterm --auth-ttl 300
+./target/release/oterm serve --bind 127.0.0.1:8782 --base-path /oterm --auth-ttl 1800
 ```
 
 ## CLI Reference
@@ -52,7 +52,7 @@ cargo build --release
 oterm otp init   [--secret-path /etc/oterm/totp.secret] [--issuer oterm] [--account "$HOSTNAME"] [--force]
 oterm otp show   [--secret-path /etc/oterm/totp.secret]
 oterm otp verify <6-digit-code> [--secret-path /etc/oterm/totp.secret]
-oterm serve      [--bind 127.0.0.1:8782] [--base-path /oterm] [--auth-ttl 300] [--ring-buffer-bytes 4194304]
+oterm serve      [--bind 127.0.0.1:8782] [--base-path /oterm] [--auth-ttl 1800] [--ring-buffer-bytes 4194304]
 ```
 
 ## License
