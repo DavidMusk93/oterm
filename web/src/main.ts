@@ -52,6 +52,7 @@ class OtermApp {
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
   private pongWatchdog: number | null = null;
+  private pongMisses = 0;
 
   private searchRegex = false;
   private searchCase = false;
@@ -745,6 +746,7 @@ class OtermApp {
           const rtt = Math.max(0, Number(BigInt(Date.now()) - frame.clientTsMs));
           this.rttBadge.textContent = `${rtt}ms`;
           this.localEcho?.updateRtt(rtt);
+          this.pongMisses = 0;
           if (this.pongWatchdog !== null) {
             window.clearTimeout(this.pongWatchdog);
             this.pongWatchdog = null;
@@ -901,6 +903,7 @@ class OtermApp {
 
   private startHeartbeat(): void {
     this.stopHeartbeat();
+    this.pongMisses = 0;
     this.sendPing();
     this.pingTimer = window.setInterval(() => this.sendPing(), PING_INTERVAL_MS);
   }
@@ -920,11 +923,18 @@ class OtermApp {
     }
     if (this.pongWatchdog !== null) window.clearTimeout(this.pongWatchdog);
     this.pongWatchdog = window.setTimeout(() => {
-      // Half-open connection detected; force reconnect
-      try {
-        this.ws?.close(4000, "pong_timeout");
-      } catch {
-        // ignore
+      // Require two consecutive misses before declaring the socket half-open:
+      // on jittery links a single delayed pong (RTT spikes well above 1s) must
+      // not tear down an otherwise healthy connection.
+      this.pongMisses += 1;
+      if (this.pongMisses >= 2) {
+        this.pongMisses = 0;
+        // Half-open connection detected; force reconnect
+        try {
+          this.ws?.close(4000, "pong_timeout");
+        } catch {
+          // ignore
+        }
       }
     }, PONG_TIMEOUT_MS);
   }

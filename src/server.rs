@@ -693,7 +693,14 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                 }
                             }
                             Ok(ClientFrame::Ping { client_ts_ms }) => {
-                                let pong = encode_pong(client_ts_ms, rem_ttl.as_secs().max(1) as u32);
+                                // Report the LIVE remaining TTL: rem_ttl from the
+                                // upgrade handshake is a stale snapshot that never
+                                // reflects touch() renewals during the connection.
+                                let rem_now = state
+                                    .auth
+                                    .validate(&auth_token)
+                                    .unwrap_or(rem_ttl);
+                                let pong = encode_pong(client_ts_ms, rem_now.as_secs().max(1) as u32);
                                 if ws_tx.send(Message::Binary(pong)).await.is_err() {
                                     break;
                                 }
