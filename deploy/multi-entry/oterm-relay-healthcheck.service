@@ -1,0 +1,7 @@
+[Unit]
+Description=oterm multi-entry relay healthcheck
+After=oterm-relay-to-tunnel.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/oterm-relay-healthcheck.sh

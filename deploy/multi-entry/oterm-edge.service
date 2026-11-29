@@ -1,0 +1,20 @@
+# Edge instance: path-qualified base path, its own TOTP secret and tmux socket.
+[Unit]
+Description=oterm web terminal (edge, /oterm-a)
+After=network.target
+
+[Service]
+Environment=HOME=/root
+Environment=TERM=xterm-256color
+Environment=OTERM_ISSUER=oterm
+ExecStart=/usr/local/bin/oterm serve --bind 127.0.0.1:8782 \
+    --base-path /oterm-a \
+    --secret-path /etc/oterm/totp.secret \
+    --tmux-socket oterm-a
+Restart=always
+RestartSec=3
+KillMode=process
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

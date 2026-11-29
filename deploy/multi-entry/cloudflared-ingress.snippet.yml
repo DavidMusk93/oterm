@@ -1,0 +1,11 @@
+# Insert these rules at the top of the tunnel's ingress list (first match wins).
+# A broader rule such as ^/oterm(/.*)?$ does not match /oterm-a — but keep the
+# specific rules first anyway so future broad rules cannot shadow them.
+ingress:
+  - hostname: ${PUBLIC_HOST}
+    path: ^/oterm-a(/.*)?$
+    service: http://127.0.0.1:18782
+  - hostname: ${PUBLIC_HOST}
+    path: ^/oterm-b(/.*)?$
+    service: http://127.0.0.1:18783
+  # ... existing rules (other paths, then the catch-all origin) ...

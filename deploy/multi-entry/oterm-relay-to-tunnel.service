@@ -1,0 +1,23 @@
+# Hub side: hand both entries to the host that runs the tunnel connector.
+#   TUNNEL:18782 -> hub:18782 -> (edge's own -R) -> edge oterm   (/oterm-a)
+#   TUNNEL:18783 -> hub:8782                                    (/oterm-b)
+# Use a dedicated key for this hop; it lands in the tunnel host's authorized_keys.
+[Unit]
+Description=reverse tunnel: oterm entries -> tunnel host
+After=network-online.target oterm.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Environment=HOME=/root
+ExecStart=/usr/bin/ssh -N -T -C -o Compression=yes \
+    -i /root/.ssh/id_ed25519_tunnel_relay -o BatchMode=yes -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=accept-new -o ControlMaster=no -o ControlPath=none \
+    -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    -o ConnectTimeout=10 \
+    -R 127.0.0.1:18782:127.0.0.1:18782 -R 127.0.0.1:18783:127.0.0.1:8782 TUNNEL_USER@TUNNEL_HOST
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

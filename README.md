@@ -46,6 +46,24 @@ cargo build --release
 ./target/release/oterm serve --bind 127.0.0.1:8782 --base-path /oterm --auth-ttl 1800
 ```
 
+## Deployment
+
+`deploy/` holds the systemd units and reverse-proxy snippets used in production.
+
+* `deploy/oterm.service` — single instance behind a TLS reverse proxy.
+* `deploy/multi-entry/` — several hosts exposed under one public hostname, one URL
+  path each (`https://${PUBLIC_HOST}/oterm-a`, `.../oterm-b`), with a hub connector
+  plus SSH reverse tunnels instead of per-host Cloudflare connectors. Documents the
+  invariants that bite: `--base-path` must equal the public path, per-instance
+  `--secret-path` / `--tmux-socket`, cookie-path isolation, legacy path aliases via
+  `proxy_cookie_path`, and a per-leg healthcheck timer.
+
+For hosts with an older glibc, ship a static binary:
+
+```bash
+rustup target add x86_64-unknown-linux-musl && cargo build --release --target x86_64-unknown-linux-musl
+```
+
 ## CLI Reference
 
 ```bash
