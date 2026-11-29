@@ -71,7 +71,7 @@ pub struct ServeArgs {
     pub issuer: String,
 
     /// TOTP account label
-    #[arg(long, env = "OTERM_ACCOUNT", default_value = "xyz69.top")]
+    #[arg(long, env = "OTERM_ACCOUNT", default_value = "")]
     pub account: String,
 }
 
@@ -118,7 +118,7 @@ pub enum OtpAction {
         secret_path: PathBuf,
         #[arg(long, env = "OTERM_ISSUER", default_value = "oterm")]
         issuer: String,
-        #[arg(long, env = "OTERM_ACCOUNT", default_value = "xyz69.top")]
+        #[arg(long, env = "OTERM_ACCOUNT", default_value = "")]
         account: String,
         /// Overwrite existing secret file if present
         #[arg(long, default_value_t = false)]
@@ -130,7 +130,7 @@ pub enum OtpAction {
         secret_path: PathBuf,
         #[arg(long, env = "OTERM_ISSUER", default_value = "oterm")]
         issuer: String,
-        #[arg(long, env = "OTERM_ACCOUNT", default_value = "xyz69.top")]
+        #[arg(long, env = "OTERM_ACCOUNT", default_value = "")]
         account: String,
     },
     /// Verify a 6-digit TOTP code against the server-side secret
@@ -139,9 +139,22 @@ pub enum OtpAction {
         secret_path: PathBuf,
         #[arg(long, env = "OTERM_ISSUER", default_value = "oterm")]
         issuer: String,
-        #[arg(long, env = "OTERM_ACCOUNT", default_value = "xyz69.top")]
+        #[arg(long, env = "OTERM_ACCOUNT", default_value = "")]
         account: String,
         /// 6-digit TOTP code
         code: String,
     },
+}
+
+/// Fall back to the machine hostname when no explicit account is configured,
+/// so the otpauth label is never hardcoded to a personal domain.
+pub fn resolve_account(account: &str) -> String {
+    if !account.trim().is_empty() {
+        return account.trim().to_string();
+    }
+    std::fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "oterm".to_string())
 }

@@ -71,7 +71,7 @@ pub async fn run_server(args: ServeArgs) -> anyhow::Result<()> {
     let auth = Arc::new(AuthManager::from_secret_file(
         &args.secret_path,
         &args.issuer,
-        &args.account,
+        &crate::config::resolve_account(&args.account),
         args.auth_ttl,
     )?);
 

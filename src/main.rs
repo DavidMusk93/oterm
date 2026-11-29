@@ -32,7 +32,7 @@ async fn main() -> Result<()> {
             } => {
                 let secret = auth::generate_secret_bytes();
                 let b32 = auth::save_secret_file(&secret_path, &secret, force)?;
-                let totp = auth::build_totp(secret, &issuer, &account)?;
+                let totp = auth::build_totp(secret, &issuer, &config::resolve_account(&account))?;
                 let url = totp.get_url();
                 let qr = auth::render_qr_terminal(&url)?;
                 println!("TOTP secret generated and saved to {}", secret_path.display());
@@ -49,7 +49,7 @@ async fn main() -> Result<()> {
             } => {
                 let secret = auth::load_secret_bytes(&secret_path)?;
                 let b32 = auth::encode_base32(&secret);
-                let totp = auth::build_totp(secret, &issuer, &account)?;
+                let totp = auth::build_totp(secret, &issuer, &config::resolve_account(&account))?;
                 let url = totp.get_url();
                 let qr = auth::render_qr_terminal(&url)?;
                 println!("Server-side TOTP secret ({}):\n", secret_path.display());
@@ -64,7 +64,7 @@ async fn main() -> Result<()> {
                 account,
                 code,
             } => {
-                let ok = auth::verify_secret_file_code(&secret_path, &issuer, &account, &code)?;
+                let ok = auth::verify_secret_file_code(&secret_path, &issuer, &config::resolve_account(&account), &code)?;
                 if ok {
                     println!("OK: valid TOTP code");
                     Ok(())
