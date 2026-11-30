@@ -36,18 +36,36 @@ export function initMobileSupport(
   }
 
   // visualViewport resize sync (iOS Safari + Android Chrome)
-  const syncViewport = () => {
+  // Coalesce to one rAF and ignore sub-pixel churn: the old code re-fit the
+  // terminal (and reflowed the PTY) on every scroll event of the visual
+  // viewport, which is exactly what made swiping feel like constant re-render.
+  let lastW = 0;
+  let lastH = 0;
+  let syncRaf: number | null = null;
+  const applyViewport = () => {
     const vv = window.visualViewport;
-    if (vv) {
-      document.documentElement.style.setProperty("--app-height", `${vv.height}px`);
-    }
+    const h = Math.round(vv ? vv.height : window.innerHeight);
+    const w = Math.round(vv ? vv.width : window.innerWidth);
+    if (h === lastH && w === lastW) return;
+    lastH = h;
+    lastW = w;
+    document.documentElement.style.setProperty("--app-height", `${h}px`);
     onViewportResize();
+  };
+  const syncViewport = () => {
+    if (syncRaf !== null) return;
+    syncRaf = window.requestAnimationFrame(() => {
+      syncRaf = null;
+      applyViewport();
+    });
   };
   if (window.visualViewport) {
     window.visualViewport.addEventListener("resize", syncViewport);
     window.visualViewport.addEventListener("scroll", syncViewport);
   }
   window.addEventListener("resize", syncViewport);
+  window.addEventListener("orientationchange", () => window.setTimeout(syncViewport, 120));
+  applyViewport();
 
   const updateModClasses = () => {
     ctrlBtn.classList.toggle("active", stickyCtrl);

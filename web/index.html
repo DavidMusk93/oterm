@@ -19,6 +19,12 @@
           <span class="brand-name">oterm</span>
           <span id="rtt-badge" class="badge">--ms</span>
         </div>
+        <button id="btn-sessions" class="session-pill" title="Switch session" aria-haspopup="dialog" aria-controls="session-sheet">
+          <span id="session-pill-dot" class="tab-dot alive"></span>
+          <span id="session-pill-name" class="session-pill-name">Sessions</span>
+          <span id="session-pill-count" class="session-pill-count">0</span>
+          <span class="session-pill-caret" aria-hidden="true">▾</span>
+        </button>
         <div id="tabs-bar" class="tabs-bar"></div>
         <button id="btn-new-tab" class="icon-btn" title="New terminal session (Alt+T)">+</button>
       </div>
@@ -36,7 +42,12 @@
           <option value="light">Solarized Light</option>
         </select>
         <button id="btn-ac-toggle" class="icon-btn active" title="Toggle smart autocomplete (→ ghost / Tab accept)">✦</button>
-        <button id="btn-mobile-bar" class="icon-btn" title="Toggle touch key bar">⌨</button>
+        <button id="btn-mobile-bar" class="icon-btn" title="Toggle touch key bar" aria-label="Toggle touch key bar">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <rect x="2.5" y="6" width="19" height="12" rx="2.4" />
+            <path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M6 13.5h.01M18 13.5h.01M9 13.5h6" stroke-linecap="round" />
+          </svg>
+        </button>
         <button id="btn-lock" class="lock-btn" title="Lock terminal now (sessions keep running in background; auto-locks when idle)">
           <span class="lock-icon">🔒</span>
           <span>Lock</span>
@@ -75,7 +86,7 @@
       <div class="ctx-right">
         <button id="btn-prev-cmd" class="ctx-action hide-sm" title="Jump to previous command block">↑ Prev Cmd</button>
         <button id="btn-next-cmd" class="ctx-action hide-sm" title="Jump to next command block">↓ Next Cmd</button>
-        <button id="btn-copy-block" class="ctx-action" title="Copy last command &amp; output block">⧉ Copy Output</button>
+        <button id="btn-copy-block" class="ctx-action" title="Copy last command &amp; output block"><span class="copy-label">⧉ Copy Output</span><span class="copy-label-sm">Copy</span></button>
       </div>
     </footer>
 
@@ -97,6 +108,23 @@
       <button data-seq="\x1b[5~">PgUp</button>
       <button data-seq="\x1b[6~">PgDn</button>
       <button id="btn-mobile-paste">Paste</button>
+    </div>
+
+    <!-- Mobile session switcher (bottom sheet) -->
+    <div id="session-sheet" class="sheet hidden" aria-hidden="true">
+      <div class="sheet-backdrop" data-sheet-close></div>
+      <section class="sheet-panel" role="dialog" aria-modal="true" aria-label="Terminal sessions">
+        <div class="sheet-grabber" aria-hidden="true"></div>
+        <header class="sheet-head">
+          <span class="sheet-title">Sessions</span>
+          <span id="sheet-count" class="sheet-count">0</span>
+          <button id="sheet-new" class="sheet-new" title="New terminal session">+ New</button>
+          <button id="sheet-close" class="sheet-close" title="Close" aria-label="Close">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke-linecap="round" /></svg>
+          </button>
+        </header>
+        <ul id="sheet-list" class="sheet-list"></ul>
+      </section>
     </div>
   </div>
 

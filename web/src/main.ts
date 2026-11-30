@@ -57,11 +57,23 @@ class OtermApp {
   private searchRegex = false;
   private searchCase = false;
 
+  private tabsSignature = "";
+  private lastSentSize = "";
+  private lastCtx = { cwd: "", branch: "", proc: "" };
+  private sheetOpen = false;
+
   // DOM elements
   private connDot = document.getElementById("conn-dot")!;
   private rttBadge = document.getElementById("rtt-badge")!;
   private sizeBadge = document.getElementById("size-badge")!;
   private tabsBar = document.getElementById("tabs-bar")!;
+  private sessionPill = document.getElementById("btn-sessions")!;
+  private sessionPillName = document.getElementById("session-pill-name")!;
+  private sessionPillCount = document.getElementById("session-pill-count")!;
+  private sessionPillDot = document.getElementById("session-pill-dot")!;
+  private sessionSheet = document.getElementById("session-sheet")!;
+  private sheetList = document.getElementById("sheet-list")!;
+  private sheetCount = document.getElementById("sheet-count")!;
   private btnLock = document.getElementById("btn-lock")!;
   private btnAcToggle = document.getElementById("btn-ac-toggle")!;
   private stickyPill = document.getElementById("sticky-history-pill")!;
@@ -98,7 +110,12 @@ class OtermApp {
       onInput: (data) => this.sendInput(data),
       onResize: (cols, rows) => {
         this.sizeBadge.textContent = `${cols}×${rows}`;
-        if (this.ws && this.ws.readyState === WebSocket.OPEN && this.activeSessionId) {
+        if (!this.activeSessionId) return;
+        const size = `${cols}x${rows}`;
+        // fitNow() already de-duplicates; this guards reconnects/attach paths too.
+        if (size === this.lastSentSize) return;
+        this.lastSentSize = size;
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
           this.ws.send(encodeResize(cols, rows));
         }
       },
@@ -255,6 +272,41 @@ class OtermApp {
     document.getElementById("btn-new-tab")!.addEventListener("click", () => {
       this.createSession();
     });
+
+    // Mobile session switcher (bottom sheet)
+    this.sessionPill.addEventListener("click", () => this.openSessionSheet());
+    document.getElementById("sheet-close")!.addEventListener("click", () => this.closeSessionSheet());
+    document.getElementById("sheet-new")!.addEventListener("click", () => {
+      this.closeSessionSheet();
+      this.createSession();
+    });
+    this.sessionSheet.querySelectorAll("[data-sheet-close]").forEach((el) => {
+      el.addEventListener("click", () => this.closeSessionSheet());
+    });
+    document.addEventListener(
+      "keydown",
+      (ev) => {
+        if (ev.key === "Escape" && this.sheetOpen) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this.closeSessionSheet();
+        }
+      },
+      true
+    );
+
+    // Tapping the terminal must focus the hidden textarea (mobile keyboards do
+    // not always focus it after sheet/drawer interactions).
+    document.getElementById("terminal-wrap")!.addEventListener(
+      "pointerdown",
+      (ev) => {
+        if (this.sheetOpen) return;
+        const target = ev.target as HTMLElement | null;
+        if (target?.closest(".sticky-pill")) return;
+        this.view.focus();
+      },
+      { passive: true }
+    );
 
     // Manual lock button
     this.btnLock.addEventListener("click", async () => {
@@ -597,12 +649,14 @@ class OtermApp {
     const data = (await resp.json()) as { sessions: SessionInfo[] };
     this.sessions = data.sessions || [];
     if (!this.activeSessionId || !this.sessions.some((s) => s.id === this.activeSessionId)) {
+      const changed = this.activeSessionId !== (this.sessions[0]?.id ?? null);
       this.activeSessionId = this.sessions[0]?.id ?? null;
+      if (changed) this.lastSentSize = "";
     }
     if (this.activeSessionId) {
       localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, this.activeSessionId);
     }
-    this.renderTabs();
+    this.renderSessions();
   }
 
   private async createSession(): Promise<void> {
@@ -632,13 +686,18 @@ class OtermApp {
     }
     this.lastSeqBySession.delete(id);
     await this.refreshSessions();
+    this.lastSentSize = "";
     if (this.activeSessionId) {
       this.attachActiveSession(true);
     }
   }
 
   private switchSession(id: string): void {
-    if (this.activeSessionId === id) return;
+    if (this.activeSessionId === id) {
+      this.closeSessionSheet();
+      this.view.focus();
+      return;
+    }
     this.activeSessionId = id;
     localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, id);
     this.localEcho?.clear();
@@ -646,13 +705,56 @@ class OtermApp {
     this.resetPendingAck();
     this.pendingInputs = [];
     this.pendingInputBytes = 0;
-    this.renderTabs();
+    // Grid may differ on the new session; force a fresh size negotiation.
+    this.lastSentSize = "";
+    this.renderSessions();
+    this.closeSessionSheet();
     // Force full snapshot when switching tabs into the shared xterm view
     this.attachActiveSession(true);
     this.view.focus();
   }
 
-  private renderTabs(): void {
+  private openSessionSheet(): void {
+    this.sheetOpen = true;
+    this.renderSessions(true);
+    this.sessionSheet.classList.remove("hidden");
+    this.sessionSheet.setAttribute("aria-hidden", "false");
+    requestAnimationFrame(() => {
+      this.sessionSheet.querySelector(".sheet-item.active")?.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  private closeSessionSheet(): void {
+    if (!this.sheetOpen) return;
+    this.sheetOpen = false;
+    this.sessionSheet.classList.add("hidden");
+    this.sessionSheet.setAttribute("aria-hidden", "true");
+    this.view?.focus();
+  }
+
+  private activeSession(): SessionInfo | undefined {
+    return this.sessions.find((s) => s.id === this.activeSessionId);
+  }
+
+  /**
+   * Renders the desktop tab strip, the mobile session pill and the sheet list.
+   * Guarded by a cheap signature: server `session` frames arrive with every
+   * context update, and blindly rebuilding innerHTML was a real repaint source.
+   */
+  private renderSessions(force = false): void {
+    const active = this.activeSession();
+    this.sessionPillName.textContent = active?.name ?? "Sessions";
+    this.sessionPillCount.textContent = String(this.sessions.length);
+    this.sessionPillDot.className = `tab-dot ${active?.alive === false ? "exited" : "alive"}`;
+    this.sheetCount.textContent = String(this.sessions.length);
+
+    const sig =
+      this.sessions.map((s) => `${s.id}:${s.name}:${s.alive ? 1 : 0}`).join("|") +
+      `#${this.activeSessionId ?? ""}`;
+    if (!force && sig === this.tabsSignature) return;
+    this.tabsSignature = sig;
+
+    // Desktop tab strip
     this.tabsBar.innerHTML = "";
     for (const sess of this.sessions) {
       const tab = document.createElement("div");
@@ -668,19 +770,7 @@ class OtermApp {
       tab.appendChild(label);
 
       tab.addEventListener("click", () => this.switchSession(sess.id));
-      tab.addEventListener("dblclick", async () => {
-        const next = window.prompt("Rename session:", sess.name);
-        if (!next || !next.trim()) return;
-        const r = await fetch(`./api/sessions/${encodeURIComponent(sess.id)}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: next.trim() }),
-        });
-        if (r.ok) {
-          sess.name = next.trim();
-          this.renderTabs();
-        }
-      });
+      tab.addEventListener("dblclick", () => this.renameSession(sess));
 
       if (this.sessions.length > 1) {
         const close = document.createElement("button");
@@ -695,6 +785,78 @@ class OtermApp {
       }
 
       this.tabsBar.appendChild(tab);
+    }
+
+    // Mobile bottom sheet list
+    this.sheetList.innerHTML = "";
+    for (const sess of this.sessions) {
+      const isActive = sess.id === this.activeSessionId;
+      const item = document.createElement("li");
+      item.className = "sheet-item" + (isActive ? " active" : "");
+      item.setAttribute("role", "button");
+      item.tabIndex = 0;
+
+      const dot = document.createElement("span");
+      dot.className = "tab-dot " + (sess.alive ? "alive" : "exited");
+      item.appendChild(dot);
+
+      const main = document.createElement("div");
+      main.className = "sheet-item-main";
+      const name = document.createElement("span");
+      name.className = "sheet-item-name";
+      name.textContent = sess.name;
+      const meta = document.createElement("span");
+      meta.className = "sheet-item-meta";
+      meta.textContent = `${sess.alive ? "running" : "exited"} · ${sess.id.slice(0, 6)}${isActive ? " · current" : ""}`;
+      main.append(name, meta);
+      item.appendChild(main);
+
+      const rename = document.createElement("button");
+      rename.className = "sheet-item-btn";
+      rename.innerHTML =
+        '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 20h4l10-10a2.5 2.5 0 0 0-3.5-3.5L4.5 16.5 4 20z" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      rename.title = "Rename session";
+      rename.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.renameSession(sess);
+      });
+      item.appendChild(rename);
+
+      if (this.sessions.length > 1) {
+        const close = document.createElement("button");
+        close.className = "sheet-item-btn danger";
+        close.innerHTML =
+          '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke-linecap="round"/></svg>';
+        close.title = "Close & kill session";
+        close.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.deleteSession(sess.id);
+        });
+        item.appendChild(close);
+      }
+
+      item.addEventListener("click", () => this.switchSession(sess.id));
+      item.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          this.switchSession(sess.id);
+        }
+      });
+      this.sheetList.appendChild(item);
+    }
+  }
+
+  private async renameSession(sess: SessionInfo): Promise<void> {
+    const next = window.prompt("Rename session:", sess.name);
+    if (!next || !next.trim()) return;
+    const r = await fetch(`./api/sessions/${encodeURIComponent(sess.id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: next.trim() }),
+    });
+    if (r.ok) {
+      sess.name = next.trim();
+      this.renderSessions(true);
     }
   }
 
@@ -757,16 +919,27 @@ class OtermApp {
           this.autocomplete.onResponse(frame.seq, frame.items);
           break;
         case "context": {
-          const shortCwd = frame.info.cwd.replace(/^\/root(?=\/|$)/, "~");
-          this.ctxCwd.textContent = shortCwd || "~";
-          this.ctxCwd.title = frame.info.cwd;
-          if (frame.info.git_branch) {
-            this.ctxBranch.textContent = `⎇ ${frame.info.git_branch}`;
-            this.ctxBranch.classList.remove("hidden");
-          } else {
-            this.ctxBranch.classList.add("hidden");
+          const shortCwd = frame.info.cwd.replace(/^\/root(?=\/|$)/, "~") || "~";
+          if (shortCwd !== this.lastCtx.cwd) {
+            this.lastCtx.cwd = shortCwd;
+            this.ctxCwd.textContent = shortCwd;
+            this.ctxCwd.title = frame.info.cwd;
           }
-          this.ctxProc.textContent = `● ${frame.info.fg_command || "shell"}`;
+          const branch = frame.info.git_branch ?? "";
+          if (branch !== this.lastCtx.branch) {
+            this.lastCtx.branch = branch;
+            if (branch) {
+              this.ctxBranch.textContent = `⎇ ${branch}`;
+              this.ctxBranch.classList.remove("hidden");
+            } else {
+              this.ctxBranch.classList.add("hidden");
+            }
+          }
+          const proc = frame.info.fg_command || "shell";
+          if (proc !== this.lastCtx.proc) {
+            this.lastCtx.proc = proc;
+            this.ctxProc.textContent = `● ${proc}`;
+          }
           const echoEnabled = frame.info.echo_enabled !== false;
           const shellSafe =
             !frame.info.alt_screen && echoEnabled && isInteractiveShell(frame.info.fg_command);
@@ -778,7 +951,7 @@ class OtermApp {
           const idx = this.sessions.findIndex((s) => s.id === frame.info.id);
           if (idx >= 0) {
             this.sessions[idx] = frame.info;
-            this.renderTabs();
+            this.renderSessions();
           }
           break;
         }
@@ -990,4 +1163,11 @@ class OtermApp {
   }
 }
 
-new OtermApp().start();
+const otermApp = new OtermApp();
+void otermApp.start();
+
+// Opt-in debug handle for end-to-end tests (?debug): read-only inspection of
+// terminal/session state without exposing it to normal users.
+if (new URLSearchParams(location.search).has("debug")) {
+  (window as unknown as { __oterm: OtermApp }).__oterm = otermApp;
+}

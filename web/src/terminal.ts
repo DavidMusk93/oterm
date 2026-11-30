@@ -129,6 +129,23 @@ export interface ScrollState {
   linesAbove: number;
 }
 
+/**
+ * Touch-first devices: the WebGL renderer costs GPU memory and can lose its
+ * context (blank canvas) after backgrounding; the DOM renderer is exact, stable
+ * and plenty fast at mobile column counts (≈40×30 cells).
+ * Override with ?gl=1 / ?gl=0.
+ */
+export function wantsWebgl(): boolean {
+  try {
+    const q = new URLSearchParams(location.search).get("gl");
+    if (q === "1") return true;
+    if (q === "0") return false;
+  } catch {
+    // ignore malformed query strings
+  }
+  return !window.matchMedia("(pointer: coarse)").matches;
+}
+
 export interface TerminalCallbacks {
   onInput: (data: string) => void;
   onResize: (cols: number, rows: number) => void;
@@ -152,6 +169,10 @@ export class OtermView {
   private resizeObserver: ResizeObserver;
   private lastAtBottom: boolean | null = null;
   private lastLinesAbove = -1;
+  private scrollRaf: number | null = null;
+  private lastCols = 0;
+  private lastRows = 0;
+  private readonly coarsePointer = window.matchMedia("(pointer: coarse)").matches;
   private writeQueue: Array<{ data: Uint8Array; endSeq: bigint; totalBytes: number; isLast: boolean }> = [];
   private pumpScheduled = false;
 
@@ -164,14 +185,20 @@ export class OtermView {
 
     this.term = new Terminal({
       allowProposedApi: true,
-      cursorBlink: true,
+      cursorBlink: !this.coarsePointer,
       cursorStyle: "bar",
       fontFamily:
         '"JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", "Noto Sans Mono CJK SC", monospace',
       fontSize: Math.min(24, Math.max(10, savedFont)),
       lineHeight: 1.22,
-      scrollback: 50000,
-      smoothScrollDuration: 90,
+      // Mobile: a long scrollback is the main memory/GC pressure source on a
+      // phone, and 50k lines of DOM rows is pure jank. Desktop keeps depth.
+      scrollback: this.coarsePointer ? 8000 : 50000,
+      // Smooth-scroll animation on a touch device fights the finger; disable it.
+      smoothScrollDuration: this.coarsePointer ? 0 : 90,
+      // Most modern terminals (and pi's palette) expect bold text to keep its
+      // hue instead of being remapped to the bright ANSI variant.
+      drawBoldTextInBrightColors: false,
       macOptionIsMeta: true,
       rightClickSelectsWord: true,
       theme: THEMES[savedTheme] ?? THEMES.tokyo,
@@ -185,7 +212,9 @@ export class OtermView {
     this.term.loadAddon(new ClipboardAddon());
 
     this.term.open(container);
-    this.enableWebGL();
+    if (wantsWebgl()) {
+      this.enableWebGL();
+    }
     this.hardenHelperTextarea();
     this.installKeyHandlers();
 
@@ -213,11 +242,17 @@ export class OtermView {
       webgl.onContextLoss(() => {
         webgl.dispose();
         this.webglAddon = null;
+        // Fall back to the DOM renderer without leaving a blank canvas behind.
+        try {
+          this.term.refresh(0, Math.max(0, this.term.rows - 1));
+        } catch {
+          // ignore
+        }
       });
       this.term.loadAddon(webgl);
       this.webglAddon = webgl;
     } catch {
-      // Automatic fallback to standard DOM/Canvas renderer
+      // Automatic fallback to standard DOM renderer
       this.webglAddon = null;
     }
   }
@@ -398,6 +433,12 @@ export class OtermView {
   }
 
   public fitNow(): { cols: number; rows: number } {
+    // A hidden/zero-sized container (backgrounded tab, sheet transition, iOS
+    // keyboard animation) must never negotiate a degenerate PTY grid.
+    const rect = this.container.getBoundingClientRect();
+    if (rect.width < 24 || rect.height < 24) {
+      return { cols: this.term.cols, rows: this.term.rows };
+    }
     try {
       this.fitAddon.fit();
     } catch {
@@ -405,8 +446,15 @@ export class OtermView {
     }
     const cols = this.term.cols;
     const rows = this.term.rows;
-    this.callbacks.onResize(cols, rows);
-    this.callbacks.onLayoutChanged?.();
+    // Only propagate a real size change: every RESIZE tears down/reflows the
+    // PTY (tmux re-layout, full repaint). Re-fitting to the same grid on each
+    // visualViewport event is pure churn and reads as "frequent re-render".
+    if (cols !== this.lastCols || rows !== this.lastRows) {
+      this.lastCols = cols;
+      this.lastRows = rows;
+      this.callbacks.onResize(cols, rows);
+      this.callbacks.onLayoutChanged?.();
+    }
     return { cols, rows };
   }
 
@@ -414,8 +462,15 @@ export class OtermView {
     const theme = THEMES[name];
     if (!theme) return;
     this.term.options.theme = theme;
+    // The WebGL renderer caches glyphs tinted with the old palette.
+    this.webglAddon?.clearTextureAtlas();
     localStorage.setItem("oterm_theme", name);
     document.documentElement.style.setProperty("--term-bg", theme.background || "#131620");
+    try {
+      this.term.refresh(0, Math.max(0, this.term.rows - 1));
+    } catch {
+      // ignore
+    }
     this.callbacks.onLayoutChanged?.();
   }
 
@@ -461,17 +516,21 @@ export class OtermView {
   }
 
   private emitScrollState(): void {
-    const buf = this.term.buffer.active;
-    const linesAbove = Math.max(0, buf.baseY - buf.viewportY);
-    const atBottom = linesAbove <= 1;
-    if (atBottom === this.lastAtBottom && linesAbove === this.lastLinesAbove) {
-      return;
-    }
-    this.lastAtBottom = atBottom;
-    this.lastLinesAbove = linesAbove;
-    this.callbacks.onScrollStateChange({
-      atBottom,
-      linesAbove,
+    if (this.scrollRaf !== null) return;
+    this.scrollRaf = window.requestAnimationFrame(() => {
+      this.scrollRaf = null;
+      const buf = this.term.buffer.active;
+      const linesAbove = Math.max(0, buf.baseY - buf.viewportY);
+      const atBottom = linesAbove <= 1;
+      if (atBottom === this.lastAtBottom && linesAbove === this.lastLinesAbove) {
+        return;
+      }
+      this.lastAtBottom = atBottom;
+      this.lastLinesAbove = linesAbove;
+      this.callbacks.onScrollStateChange({
+        atBottom,
+        linesAbove,
+      });
     });
   }
 
