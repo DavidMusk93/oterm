@@ -865,7 +865,7 @@ class OtermApp {
 
   /**
    * Loads backend identity so several oterm instances are tellable apart in the
-   * browser tab strip (e.g. `[sg_d] · term-2 · oterm`).
+   * browser tab strip (e.g. `oterm · sg_d · term-2`).
    */
   private async loadBackendMeta(): Promise<void> {
     try {
@@ -901,13 +901,19 @@ class OtermApp {
     }
   }
 
+  /**
+   * Tab title, broad -> narrow: product · backend · session.
+   * No brackets — the backend is a first-class scope, not a tag — and the
+   * backend sits in the middle so a narrow tab truncates the session name
+   * (the part you can also see in the UI) instead of hiding which host you
+   * are on.
+   */
   private updateTitle(): void {
-    const parts: string[] = [];
-    if (this.backendLabel) parts.push(`[${this.backendLabel}]`);
+    const parts = ["oterm"];
+    if (this.backendLabel) parts.push(this.backendLabel);
     const active = this.activeSession();
     if (active) parts.push(active.name);
-    parts.push("oterm");
-    if (!this.authenticated) parts.push("locked");
+    if (!this.authenticated && this.hasEverUnlocked) parts.push("locked");
     document.title = parts.join(" · ");
   }
 

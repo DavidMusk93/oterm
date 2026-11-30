@@ -34,7 +34,7 @@ A state-of-the-art, single-binary Rust web terminal with **server-bound TOTP aut
   - Predicted local echo (Mosh-style): keystrokes paint at the cursor cell in a DOM overlay and are reconciled against the real PTY output. Shells keep the conservative end-of-line/echo-flag rules; alt-screen TUIs (pi, vim, htop) predict too and retire the ink the moment the app repaints the row. Disabled below 60 ms RTT so fast links never double-paint.
   - Input is coalesced for at most 12 ms before going out as one `INPUT` frame (control keys/escape sequences/pastes flush immediately), which removes one WebSocket frame per keystroke without adding perceivable latency.
   - `?debug=1` exposes a read-only `window.__oterm` handle for end-to-end tests.
-  - **Backend identity**: `serve --label sg_d` (or `OTERM_LABEL`) sets a display name surfaced in the browser tab (`[sg_d] · term-2 · oterm`), a top-bar chip, and the mobile session sheet; `GET /api/meta` (auth required) returns label/hostname/base-path/version, and `/api/health` exposes `label` for probes.
+  - **Backend identity**: `serve --label sg_d` (or `OTERM_LABEL`) sets a display name surfaced in the browser tab (`oterm · sg_d · term-2`, product → backend → session), a top-bar chip, and the mobile session sheet; `GET /api/meta` (auth required) returns label/hostname/base-path/version, and `/api/health` exposes `label` for probes.
 
 ## Build & Run
 
