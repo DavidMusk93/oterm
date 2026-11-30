@@ -750,6 +750,15 @@ fn ensure_tmux_server_defaults(socket: &str) {
     let _ = tmux_command()
         .args(["-L", socket, "set-option", "-g", "history-limit", "100000"])
         .status();
+    // pi (and other kitty-keyboard-aware TUIs) need tmux to forward modified
+    // keys as CSI-u instead of collapsing them; without it pi warns "Modified
+    // Enter keys may not work" and Enter variants/chords are lost.
+    let _ = tmux_command()
+        .args(["-L", socket, "set-option", "-sg", "extended-keys", "on"])
+        .status();
+    let _ = tmux_command()
+        .args(["-L", socket, "set-option", "-sg", "extended-keys-format", "csi-u"])
+        .status();
     let _ = tmux_command()
         .args([
             "-L",
@@ -774,6 +783,8 @@ fn configure_tmux_session(
         ("terminal-overrides", ",xterm*:smcup@:rmcup@:indn@:dl@:dl1@"),
         ("escape-time", "0"),
         ("focus-events", "on"),
+        ("extended-keys", "on"),
+        ("extended-keys-format", "csi-u"),
         ("set-clipboard", "on"),
     ];
     for (k, v) in server_opts {
