@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
@@ -20,6 +20,8 @@ const BROADCAST_CAPACITY: usize = 512;
 const PTY_READ_BUF_SIZE: usize = 16 * 1024;
 const TMUX_SESSION_PREFIX: &str = "oterm_";
 const CONTEXT_CACHE_TTL: Duration = Duration::from_millis(1500);
+/// Longest accepted session name in chars (not bytes).
+pub const MAX_SESSION_NAME_CHARS: usize = 48;
 
 #[derive(Debug, Clone)]
 pub struct OutputChunk {
@@ -56,6 +58,11 @@ impl SessionContext {
 pub struct TerminalSession {
     pub id: String,
     name: RwLock<String>,
+    /// Serializes the durable+memory rename transaction (persist tmux attribute,
+    /// then commit in memory) so two concurrent renames cannot tear the two
+    /// stores apart.
+    rename_guard: Mutex<()>,
+    name_rev: AtomicU64,
     created_at_ms: u64,
     tmux_socket: Option<String>,
     tmux_session: Option<String>,
@@ -275,6 +282,8 @@ impl TerminalSession {
         let session = Arc::new(Self {
             id: id.clone(),
             name: RwLock::new(name),
+            rename_guard: Mutex::new(()),
+            name_rev: AtomicU64::new(0),
             created_at_ms,
             tmux_socket,
             tmux_session,
@@ -352,6 +361,7 @@ impl TerminalSession {
         SessionInfo {
             id: self.id.clone(),
             name: self.name.read().unwrap().clone(),
+            name_rev: self.name_rev.load(Ordering::SeqCst),
             cols,
             rows,
             alive: self.alive.load(Ordering::SeqCst),
@@ -362,17 +372,54 @@ impl TerminalSession {
         }
     }
 
-    pub fn rename(&self, new_name: String) {
-        let trimmed = new_name.trim();
-        if !trimmed.is_empty() {
-            let clean: String = trimmed.chars().take(48).collect();
-            *self.name.write().unwrap() = clean.clone();
-            if let (Some(sock), Some(tname)) = (&self.tmux_socket, &self.tmux_session) {
-                let _ = tmux_command()
-                    .args(["-L", sock, "set-option", "-t", tname, "@oterm_name", &clean])
-                    .status();
-            }
+    /// Renames the session as ONE transaction over two stores:
+    ///
+    /// ```text
+    ///  rename_durable(clean)
+    ///    |-- lock rename_guard (serialize concurrent renames)
+    ///    |-- 1. write tmux user option @oterm_name   <- durable store
+    ///    |        fail  -> return Err, memory NOT touched (no torn state)
+    ///    |-- 2. commit in memory + bump name_rev     <- published to clients
+    ///    +-- return the canonical SessionInfo
+    /// ```
+    ///
+    /// This is blocking (it shells out to tmux), so async callers must run it on
+    /// `spawn_blocking`; doing it inline stalls a tokio worker thread.
+    pub fn rename_durable(&self, clean: String) -> Result<SessionInfo> {
+        let _tx = self.rename_guard.lock().unwrap();
+        self.persist_name(&clean)?;
+        Ok(self.commit_name(clean))
+    }
+
+    /// Writes the name into tmux user options, which is what
+    /// `recover_tmux_sessions` reads back after a server restart. Direct-PTY
+    /// sessions have no durable store, so memory is all they have.
+    fn persist_name(&self, clean: &str) -> Result<()> {
+        let (Some(sock), Some(tname)) = (&self.tmux_socket, &self.tmux_session) else {
+            return Ok(());
+        };
+        let out = tmux_command()
+            .args(["-L", sock, "set-option", "-t", tname, "@oterm_name", clean])
+            .output()
+            .context("failed to run tmux set-option @oterm_name")?;
+        if !out.status.success() {
+            bail!(
+                "tmux set-option @oterm_name failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
+        Ok(())
+    }
+
+    fn commit_name(&self, clean: String) -> SessionInfo {
+        *self.name.write().unwrap() = clean;
+        // Wall-clock based so revisions keep increasing across a process restart
+        // (a restarted server re-attaches sessions with revision 0; a counter
+        // that reset would make every client treat the new frames as stale).
+        let prev = self.name_rev.load(Ordering::SeqCst);
+        self.name_rev
+            .store(now_ms().max(prev + 1), Ordering::SeqCst);
+        self.info()
     }
 
     pub fn write_input(&self, data: &[u8]) -> Result<()> {
@@ -743,6 +790,45 @@ fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Canonicalizes a user-supplied session name:
+///
+/// * drops control characters (`\u{0}`..`\u{1f}`, DEL) — they would corrupt the
+///   tmux `-F` format string and the tab title;
+/// * collapses whitespace runs into single spaces (tmux `-F` output is
+///   tab-separated, so raw tabs are unrepresentable anyway);
+/// * caps the length at [`MAX_SESSION_NAME_CHARS`] chars;
+/// * returns `None` when nothing usable is left (empty / whitespace only).
+///
+/// The client mirrors this normalization, but the server stays authoritative:
+/// the canonical name is what comes back in the rename response.
+pub fn normalize_session_name(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(MAX_SESSION_NAME_CHARS * 4));
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if out.chars().count() >= MAX_SESSION_NAME_CHARS {
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim_end();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn ensure_tmux_server_defaults(socket: &str) {
     let _ = tmux_command()
         .args(["-L", socket, "start-server"])
@@ -1030,4 +1116,47 @@ fn tmux_command() -> Command {
         c.env("HOME", home);
     }
     c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_trims_and_collapses_whitespace() {
+        assert_eq!(normalize_session_name("  web  dev \t ").as_deref(), Some("web dev"));
+    }
+
+    #[test]
+    fn normalize_rejects_empty_and_control_only() {
+        assert_eq!(normalize_session_name(""), None);
+        assert_eq!(normalize_session_name("   \t\n "), None);
+        assert_eq!(normalize_session_name("\u{7}\u{1b}\u{0}\u{7f}"), None);
+    }
+
+    #[test]
+    fn normalize_strips_control_chars_instead_of_failing() {
+        // A pasted escape/ANSI sequence must not reach tmux's -F format output.
+        assert_eq!(
+            normalize_session_name("api\u{1b}[0m service\u{0}").as_deref(),
+            Some("api[0m service")
+        );
+    }
+
+    #[test]
+    fn normalize_caps_at_char_boundary() {
+        let long = "长".repeat(80);
+        let out = normalize_session_name(&long).unwrap();
+        assert_eq!(out.chars().count(), MAX_SESSION_NAME_CHARS);
+        // Char-based, not byte-based: 48 CJK chars are 144 bytes but valid UTF-8.
+        assert_eq!(out.len(), MAX_SESSION_NAME_CHARS * 3);
+    }
+
+    #[test]
+    fn normalize_caps_after_collapsing_spaces() {
+        let raw = format!("{}   tail", "a".repeat(MAX_SESSION_NAME_CHARS));
+        let out = normalize_session_name(&raw).unwrap();
+        assert_eq!(out.chars().count(), MAX_SESSION_NAME_CHARS);
+        assert!(!out.ends_with(' '));
+    }
 }

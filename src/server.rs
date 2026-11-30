@@ -4,11 +4,11 @@ use crate::complete::{CompletionEngine, CompletionResponse};
 use crate::config::ServeArgs;
 use crate::protocol::{
     decode_client_frame, encode_json_frame, encode_output, encode_pong, encode_snapshot,
-    AuthLockPayload, ClientFrame, ContextPayload, ErrorPayload, OP_AUTH_LOCK, OP_COMPLETE_RES,
-    OP_CONTEXT, OP_ERROR, OP_SESSION,
+    AuthLockPayload, ClientFrame, ContextPayload, ErrorPayload, SessionInfo, OP_AUTH_LOCK,
+    OP_COMPLETE_RES, OP_CONTEXT, OP_ERROR, OP_SESSION,
 };
 use crate::ringbuf::ReplaySlice;
-use crate::session::{SessionManager, TerminalSession};
+use crate::session::{normalize_session_name, SessionManager, TerminalSession};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -45,6 +45,9 @@ pub struct AppState {
     pub hostname: String,
     /// TOTP account (issuer label), informational only.
     pub account: String,
+    /// Fan-out of session metadata changes (currently renames) so every open tab
+    /// converges immediately instead of re-polling `/api/sessions`.
+    pub session_events: broadcast::Sender<SessionInfo>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -101,6 +104,7 @@ pub async fn run_server(args: ServeArgs) -> anyhow::Result<()> {
     let hostname = crate::config::hostname();
     let account = crate::config::resolve_account(&args.account);
     info!("oterm backend label: {label} (host={hostname})");
+    let (session_events, _) = broadcast::channel(64);
     let state = AppState {
         auth,
         sessions,
@@ -110,6 +114,7 @@ pub async fn run_server(args: ServeArgs) -> anyhow::Result<()> {
         label,
         hostname,
         account,
+        session_events,
     };
 
     let app = build_router(state);
@@ -494,16 +499,58 @@ async fn rename_session(
     if let Err(resp) = require_auth_touch(&state, &jar) {
         return resp;
     }
-    match state.sessions.get(&id) {
-        Some(sess) => {
-            sess.rename(req.name);
-            Json(sess.info()).into_response()
-        }
-        None => (
+    let Some(sess) = state.sessions.get(&id) else {
+        return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "session_not_found" })),
         )
-            .into_response(),
+            .into_response();
+    };
+
+    // Server-authoritative normalization: the canonical name (trimmed, control
+    // chars stripped, capped) is what the client must display, not its input.
+    let Some(clean) = normalize_session_name(&req.name) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_name",
+                "message": "Session name must contain at least one printable character.",
+            })),
+        )
+            .into_response();
+    };
+
+    // The rename is a two-store transaction (tmux user option + memory) that
+    // shells out to tmux, so it must not run on a tokio worker thread.
+    match tokio::task::spawn_blocking(move || sess.rename_durable(clean)).await {
+        Ok(Ok(info)) => {
+            // Cache invalidation by event, not by polling: every connected tab
+            // gets the canonical SessionInfo (with the new name_rev).
+            let _ = state.session_events.send(info.clone());
+            Json(info).into_response()
+        }
+        Ok(Err(e)) => {
+            warn!("rename failed for session {id}: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "rename_not_persisted",
+                    "message": format!("Rename was not persisted: {e}"),
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            warn!("rename task failed for session {id}: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "rename_task_failed",
+                    "message": "Rename task aborted; nothing was changed.",
+                })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -569,6 +616,9 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
     let mut acked_seq: u64 = 0;
     let mut backpressure_paused = false;
     let mut last_context: Option<ContextPayload> = None;
+    // Metadata fan-out: a rename in any tab/device reaches every open socket.
+    let mut session_events_rx = state.session_events.subscribe();
+    let mut session_events_open = true;
 
     // Non-blocking channel for background autocomplete & context probe results so
     // the WS input/output loop is NEVER stalled by tmux subprocesses or disk scans.
@@ -970,6 +1020,28 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                 }));
                             }
                         });
+                    }
+                }
+            }
+            // Priority 6: session metadata fan-out (rename from any tab/device).
+            // A rename is low-rate, so this never competes with PTY output.
+            ev = session_events_rx.recv(), if session_events_open => {
+                match ev {
+                    Ok(info) => {
+                        let frame = encode_json_frame(OP_SESSION, &info);
+                        if ws_tx.send(Message::Binary(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    // Lagged means we dropped a burst of renames; the client
+                    // re-syncs from its own PATCH response or the next attach.
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        debug!("session event stream lagged by {n}; client will re-sync");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        // Sender lives for the whole process; disable the branch so
+                        // a closed channel cannot spin the select loop.
+                        session_events_open = false;
                     }
                 }
             }

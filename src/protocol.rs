@@ -46,6 +46,11 @@ fn default_rows() -> u16 {
 pub struct SessionInfo {
     pub id: String,
     pub name: String,
+    /// Monotonic revision of this session's name, bumped on every accepted
+    /// rename. Clients keep the highest revision they have seen and never let an
+    /// older one move the name backwards. Wall-clock based (see `commit_name`) so
+    /// it stays comparable across a server restart.
+    pub name_rev: u64,
     pub cols: u16,
     pub rows: u16,
     pub alive: bool,
