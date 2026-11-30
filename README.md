@@ -25,10 +25,13 @@ A state-of-the-art, single-binary Rust web terminal with **server-bound TOTP aut
 - **Application-Layer Flow Control**: Client sends `ACK(seq)` inside `xterm.write()` completion callbacks; server enforces a 256 KiB in-flight window so high-throughput output (`cat huge.log`, AI CLIs) never freezes the browser.
 - **Keepalive & Network Roaming**: 20-second `PING`/`PONG` heartbeat (with RTT display and Cloudflare 100s WS idle timeout protection), exponential backoff reconnect, and instant wakeup on `online` / `visibilitychange`.
 - **SOTA Terminal UX**:
-  - WebGL GPU-accelerated rendering with automatic DOM/Canvas fallback on context loss.
-  - Multi-session tab bar (create, switch, double-click rename, kill).
+  - GPU-accelerated rendering on desktop (WebGL, automatic fallback on context loss) and the exact DOM renderer on touch devices (`?gl=1` / `?gl=0` overrides): phones get stable glyph metrics, no GPU stall on every swipe.
+  - Multi-session tab bar with double-click rename and kill on desktop; on phones the tab strip collapses into a single **session pill** that opens a full-width bottom-sheet switcher (per-session status, rename, close, `+ New`) instead of a 10-px horizontal scroll window.
+  - Resize is negotiated once per real grid change; `visualViewport` scroll/resize events are coalesced into one rAF, so opening the keyboard or swiping does not reflow the PTY on every event.
   - Scrollback search (`Ctrl+Shift+F`, regex + case-sensitive), smart copy/paste (`Ctrl+C` copies when text is selected, bracketed paste on `Ctrl+Shift+V`), font zoom (`Ctrl+`/`Ctrl-`/`Ctrl+0`), 5 themes.
-  - Mobile `VirtualKeyboard` / `visualViewport` handling + sticky `Ctrl`/`Alt` accessory key bar.
+  - Mobile `VirtualKeyboard` / `visualViewport` handling + sticky `Ctrl`/`Alt` accessory key bar, safe-area aware, and a full-width Prev/Next/Latest history bar that never overflows the viewport.
+  - tmux sessions enable `extended-keys on` (CSI-u) when the tmux version supports it, so TUI agents such as pi keep modified Enter/chords instead of warning about lost keys.
+  - `?debug=1` exposes a read-only `window.__oterm` handle for end-to-end tests.
 
 ## Build & Run
 
