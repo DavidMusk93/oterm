@@ -99,6 +99,23 @@ html, body {
   50% { opacity: 0.35; }
 }
 
+/* Backend identity chip: distinguishes sg_d / d2 / … instances at a glance */
+.backend-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  line-height: 1;
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(122, 162, 247, 0.4);
+  background: rgba(122, 162, 247, 0.12);
+  color: var(--accent);
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .badge {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
@@ -209,6 +226,15 @@ html, body {
   background: rgba(122, 162, 247, 0.16);
   border-radius: 999px;
   padding: 2px 7px;
+}
+.sheet-backend {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 38vw;
 }
 .sheet-new, .sheet-close {
   height: 34px;
@@ -914,7 +940,7 @@ html, body {
     overflow: hidden;
   }
   .brand { padding: 0 2px; gap: 4px; }
-  .brand-name, #rtt-badge, #size-badge { display: none; }
+  .brand-name, #rtt-badge, #size-badge, #backend-chip { display: none; }
   .topbar-left { flex: 1 1 auto; gap: 4px; overflow: hidden; }
   .topbar-right { flex: 0 0 auto; gap: 4px; }
   .tabs-bar { display: none; }

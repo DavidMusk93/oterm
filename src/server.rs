@@ -39,12 +39,19 @@ pub struct AppState {
     pub completer: Arc<CompletionEngine>,
     pub base_path: String,
     pub secure_cookie: bool,
+    /// Display label (tab title / UI chip) so several instances are distinguishable.
+    pub label: String,
+    /// Machine hostname, informational only.
+    pub hostname: String,
+    /// TOTP account (issuer label), informational only.
+    pub account: String,
 }
 
 pub fn build_router(state: AppState) -> Router {
     let inner = Router::new()
         .route("/", get(serve_index))
         .route("/api/health", get(health))
+        .route("/api/meta", get(meta))
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/touch", post(auth_touch))
         .route("/api/auth/verify", post(auth_verify))
@@ -90,12 +97,19 @@ pub async fn run_server(args: ServeArgs) -> anyhow::Result<()> {
     let completer = Arc::new(CompletionEngine::new());
 
     let base_path = args.normalized_base_path();
+    let label = crate::config::resolve_label(&args.label);
+    let hostname = crate::config::hostname();
+    let account = crate::config::resolve_account(&args.account);
+    info!("oterm backend label: {label} (host={hostname})");
     let state = AppState {
         auth,
         sessions,
         completer,
         base_path: base_path.clone(),
         secure_cookie: args.secure_cookie,
+        label,
+        hostname,
+        account,
     };
 
     let app = build_router(state);
@@ -116,8 +130,46 @@ pub async fn run_server(args: ServeArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({ "ok": true, "service": "oterm" }))
+async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "oterm",
+        "label": state.label,
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+#[derive(Serialize)]
+struct MetaResp {
+    label: String,
+    hostname: String,
+    account: String,
+    base_path: String,
+    version: &'static str,
+}
+
+/// Backend identity for the browser tab / UI. Requires an unlocked session so
+/// hostnames are not exposed to unauthenticated clients.
+async fn meta(State(state): State<AppState>, jar: CookieJar) -> Response {
+    let unlocked = jar
+        .get(COOKIE_NAME)
+        .and_then(|c| state.auth.validate(c.value()))
+        .is_some();
+    if !unlocked {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "auth_required" })),
+        )
+            .into_response();
+    }
+    Json(MetaResp {
+        label: state.label.clone(),
+        hostname: state.hostname.clone(),
+        account: state.account.clone(),
+        base_path: state.base_path.clone(),
+        version: env!("CARGO_PKG_VERSION"),
+    })
+    .into_response()
 }
 
 async fn serve_index() -> Response {
@@ -608,6 +660,10 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                 // Detach previous if switching tabs on same socket
                                 drop(attached.take());
                                 let _ = sess.resize(req.cols, req.rows);
+                                // Push cwd/fg-process/alt-screen state immediately instead of
+                                // waiting up to 2s: the client gates predictive local echo and
+                                // the context bar on this frame.
+                                ctx_tick.reset();
                                 let (rx, slice) = sess.subscribe_and_slice(req.last_seq);
                                 let guard = ClientGuard::new(Arc::clone(&sess));
 

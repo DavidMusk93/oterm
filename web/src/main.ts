@@ -23,6 +23,10 @@ const ACK_COALESCE_MS = 80;
 const ACK_IMMEDIATE_BYTES = 32 * 1024;
 const PENDING_INPUT_MAX_BYTES = 2048;
 const PENDING_INPUT_MAX_AGE_MS = 10_000;
+/// Printable keystrokes are coalesced for at most one animation frame before
+/// going out as a single INPUT frame; control keys flush immediately.
+const INPUT_BATCH_MS = 12;
+const INPUT_CONTROL_RE = /[\x00-\x1f\x7f]/;
 const ACTIVE_SESSION_STORAGE_KEY = "oterm_active_session";
 
 class OtermApp {
@@ -40,6 +44,8 @@ class OtermApp {
   private ackFlushTimer: number | null = null;
   private pendingInputs: Array<{ data: string; ts: number }> = [];
   private pendingInputBytes = 0;
+  private outBuf = "";
+  private outBufTimer: number | null = null;
   private wsEverOpenedThisAttempt = false;
 
   private authenticated = false;
@@ -58,6 +64,8 @@ class OtermApp {
   private searchCase = false;
 
   private tabsSignature = "";
+  private backendLabel = "";
+  private backendHost = "";
   private lastSentSize = "";
   private lastCtx = { cwd: "", branch: "", proc: "" };
   private sheetOpen = false;
@@ -195,8 +203,12 @@ class OtermApp {
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         ensureConnected();
+      } else {
+        // Never leave the last keystroke sitting in the batch buffer.
+        this.flushInput();
       }
     });
+    window.addEventListener("pagehide", () => this.flushInput());
 
     await this.checkAuthStatus();
   }
@@ -572,6 +584,7 @@ class OtermApp {
     this.authOverlay.classList.add("hidden");
     this.reconnectAttempt = 0;
     this.view.focus();
+    void this.loadBackendMeta();
 
     // Fast path: if we already know activeSessionId (e.g. unlocking from idle lock),
     // open WS immediately in parallel with refreshing session list to halve resume latency!
@@ -592,9 +605,11 @@ class OtermApp {
 
   private lockSession(message: string): void {
     this.authenticated = false;
+    this.updateTitle();
     this.localEcho?.clear();
     this.autocomplete?.clear();
     this.resetPendingAck();
+    this.dropQueuedInput();
     this.pendingInputs = [];
     this.pendingInputBytes = 0;
     this.stopHeartbeat();
@@ -698,6 +713,7 @@ class OtermApp {
       this.view.focus();
       return;
     }
+    this.flushInput();
     this.activeSessionId = id;
     localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, id);
     this.localEcho?.clear();
@@ -747,6 +763,7 @@ class OtermApp {
     this.sessionPillCount.textContent = String(this.sessions.length);
     this.sessionPillDot.className = `tab-dot ${active?.alive === false ? "exited" : "alive"}`;
     this.sheetCount.textContent = String(this.sessions.length);
+    this.updateTitle();
 
     const sig =
       this.sessions.map((s) => `${s.id}:${s.name}:${s.alive ? 1 : 0}`).join("|") +
@@ -844,6 +861,54 @@ class OtermApp {
       });
       this.sheetList.appendChild(item);
     }
+  }
+
+  /**
+   * Loads backend identity so several oterm instances are tellable apart in the
+   * browser tab strip (e.g. `[sg_d] · term-2 · oterm`).
+   */
+  private async loadBackendMeta(): Promise<void> {
+    try {
+      const r = await fetch("./api/meta", { cache: "no-store" });
+      if (!r.ok) return;
+      const meta = (await r.json()) as {
+        label?: string;
+        hostname?: string;
+        base_path?: string;
+        version?: string;
+      };
+      this.backendLabel = (meta.label || meta.hostname || "").trim();
+      this.backendHost = (meta.hostname || "").trim();
+      const chip = document.getElementById("backend-chip");
+      if (chip) {
+        chip.textContent = this.backendLabel;
+        chip.title = [this.backendHost, meta.base_path || "/", meta.version ? `v${meta.version}` : ""]
+          .filter(Boolean)
+          .join(" · ");
+        chip.classList.toggle("hidden", this.backendLabel.length === 0);
+      }
+      const sheetBackend = document.getElementById("sheet-backend");
+      if (sheetBackend) {
+        sheetBackend.textContent = this.backendLabel
+          ? meta.version
+            ? `${this.backendLabel} · v${meta.version}`
+            : this.backendLabel
+          : "";
+      }
+      this.updateTitle();
+    } catch {
+      // Keep the generic title when the backend is unreachable.
+    }
+  }
+
+  private updateTitle(): void {
+    const parts: string[] = [];
+    if (this.backendLabel) parts.push(`[${this.backendLabel}]`);
+    const active = this.activeSession();
+    if (active) parts.push(active.name);
+    parts.push("oterm");
+    if (!this.authenticated) parts.push("locked");
+    document.title = parts.join(" · ");
   }
 
   private async renameSession(sess: SessionInfo): Promise<void> {
@@ -1003,19 +1068,51 @@ class OtermApp {
 
   private sendInput(data: string): void {
     if (!this.authenticated) return;
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      // Buffer keystrokes across brief network blips / reconnects so typing is never dropped
-      if (this.pendingInputBytes + data.length <= PENDING_INPUT_MAX_BYTES) {
-        this.pendingInputs.push({ data, ts: Date.now() });
-        this.pendingInputBytes += data.length;
-      }
-      this.localEcho?.onUserInput(data);
-      return;
-    }
-    this.ws.send(encodeInput(data));
+    // Optimistic paint first: the glyph must appear now, not after the WAN RTT.
     this.localEcho?.onUserInput(data);
     this.autocomplete?.onUserInput();
-    this.recordUserActivity(true);
+
+    this.outBuf += data;
+    // Control keys / escape sequences / pastes are time-sensitive: no batching.
+    if (data.length > 1 || INPUT_CONTROL_RE.test(data)) {
+      this.flushInput();
+      return;
+    }
+    if (this.outBufTimer === null) {
+      this.outBufTimer = window.setTimeout(() => {
+        this.outBufTimer = null;
+        this.flushInput();
+      }, INPUT_BATCH_MS);
+    }
+  }
+
+  /** Sends every queued keystroke as one INPUT frame (or buffers it offline). */
+  private flushInput(): void {
+    if (this.outBufTimer !== null) {
+      window.clearTimeout(this.outBufTimer);
+      this.outBufTimer = null;
+    }
+    if (this.outBuf.length === 0) return;
+    const payload = this.outBuf;
+    this.outBuf = "";
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(encodeInput(payload));
+      this.recordUserActivity(true);
+      return;
+    }
+    // Buffer across brief network blips / reconnects so typing is never dropped
+    if (this.pendingInputBytes + payload.length <= PENDING_INPUT_MAX_BYTES) {
+      this.pendingInputs.push({ data: payload, ts: Date.now() });
+      this.pendingInputBytes += payload.length;
+    }
+  }
+
+  private dropQueuedInput(): void {
+    if (this.outBufTimer !== null) {
+      window.clearTimeout(this.outBufTimer);
+      this.outBufTimer = null;
+    }
+    this.outBuf = "";
   }
 
   private flushPendingInputs(): void {

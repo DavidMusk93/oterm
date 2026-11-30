@@ -31,7 +31,10 @@ A state-of-the-art, single-binary Rust web terminal with **server-bound TOTP aut
   - Scrollback search (`Ctrl+Shift+F`, regex + case-sensitive), smart copy/paste (`Ctrl+C` copies when text is selected, bracketed paste on `Ctrl+Shift+V`), font zoom (`Ctrl+`/`Ctrl-`/`Ctrl+0`), 5 themes.
   - Mobile `VirtualKeyboard` / `visualViewport` handling + sticky `Ctrl`/`Alt` accessory key bar, safe-area aware, and a full-width Prev/Next/Latest history bar that never overflows the viewport.
   - tmux sessions enable `extended-keys on` (CSI-u) when the tmux version supports it, so TUI agents such as pi keep modified Enter/chords instead of warning about lost keys.
+  - Predicted local echo (Mosh-style): keystrokes paint at the cursor cell in a DOM overlay and are reconciled against the real PTY output. Shells keep the conservative end-of-line/echo-flag rules; alt-screen TUIs (pi, vim, htop) predict too and retire the ink the moment the app repaints the row. Disabled below 60 ms RTT so fast links never double-paint.
+  - Input is coalesced for at most 12 ms before going out as one `INPUT` frame (control keys/escape sequences/pastes flush immediately), which removes one WebSocket frame per keystroke without adding perceivable latency.
   - `?debug=1` exposes a read-only `window.__oterm` handle for end-to-end tests.
+  - **Backend identity**: `serve --label sg_d` (or `OTERM_LABEL`) sets a display name surfaced in the browser tab (`[sg_d] · term-2 · oterm`), a top-bar chip, and the mobile session sheet; `GET /api/meta` (auth required) returns label/hostname/base-path/version, and `/api/health` exposes `label` for probes.
 
 ## Build & Run
 
@@ -73,7 +76,7 @@ rustup target add x86_64-unknown-linux-musl && cargo build --release --target x8
 oterm otp init   [--secret-path /etc/oterm/totp.secret] [--issuer oterm] [--account "$HOSTNAME"] [--force]
 oterm otp show   [--secret-path /etc/oterm/totp.secret]
 oterm otp verify <6-digit-code> [--secret-path /etc/oterm/totp.secret]
-oterm serve      [--bind 127.0.0.1:8782] [--base-path /oterm] [--auth-ttl 1800] [--ring-buffer-bytes 4194304]
+oterm serve      [--bind 127.0.0.1:8782] [--base-path /oterm] [--auth-ttl 1800] [--ring-buffer-bytes 4194304] [--label sg_d]
 ```
 
 ## License

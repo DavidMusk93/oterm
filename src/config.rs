@@ -73,6 +73,10 @@ pub struct ServeArgs {
     /// TOTP account label
     #[arg(long, env = "OTERM_ACCOUNT", default_value = "")]
     pub account: String,
+
+    /// Human-readable backend label shown in the browser tab and UI (defaults to hostname)
+    #[arg(long, env = "OTERM_LABEL")]
+    pub label: Option<String>,
 }
 
 impl ServeArgs {
@@ -144,6 +148,34 @@ pub enum OtpAction {
         /// 6-digit TOTP code
         code: String,
     },
+}
+
+/// Short machine hostname (`/etc/hostname` first, then `$HOSTNAME`).
+pub fn hostname() -> String {
+    for path in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
+        if let Ok(s) = std::fs::read_to_string(path) {
+            let name = s.trim();
+            if !name.is_empty() {
+                return name.split('.').next().unwrap_or(name).to_string();
+            }
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "oterm".to_string())
+}
+
+/// Backend label used to tell several oterm instances apart in browser tabs.
+/// Explicit `--label` / `OTERM_LABEL` wins, otherwise the short hostname.
+pub fn resolve_label(label: &Option<String>) -> String {
+    label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(hostname)
 }
 
 /// Fall back to the machine hostname when no explicit account is configured,

@@ -17,6 +17,7 @@
           <img class="brand-logo" src="./logo.svg?v=4" alt="oterm" width="22" height="22" />
           <span id="conn-dot" class="dot dot-offline"></span>
           <span class="brand-name">oterm</span>
+          <span id="backend-chip" class="backend-chip hidden"></span>
           <span id="rtt-badge" class="badge">--ms</span>
         </div>
         <button id="btn-sessions" class="session-pill" title="Switch session" aria-haspopup="dialog" aria-controls="session-sheet">
@@ -118,6 +119,7 @@
         <header class="sheet-head">
           <span class="sheet-title">Sessions</span>
           <span id="sheet-count" class="sheet-count">0</span>
+          <span id="sheet-backend" class="sheet-backend"></span>
           <button id="sheet-new" class="sheet-new" title="New terminal session">+ New</button>
           <button id="sheet-close" class="sheet-close" title="Close" aria-label="Close">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke-linecap="round" /></svg>

@@ -1,6 +1,9 @@
 import type { Terminal } from "@xterm/xterm";
 
-const EXPIRE_MS = 1500;
+const SHELL_EXPIRE_MS = 1500;
+const TUI_EXPIRE_MS = 2000;
+const MIN_PREDICT_RTT_MS = 60;
+const MAX_PREDICT_CHARS = 64;
 const SHELL_NAMES = new Set(["bash", "zsh", "sh", "dash", "fish", "ash", "ksh"]);
 
 interface CellMetrics {
@@ -17,26 +20,39 @@ export function isInteractiveShell(fgCommand: string): boolean {
   return SHELL_NAMES.has(base);
 }
 
+type Mode = "off" | "shell" | "tui";
+
 /**
- * Mosh-style conservative predictive local echo overlay.
+ * Mosh-style predictive local echo overlay.
  *
- * Renders printable ASCII keystrokes immediately at the exact cursor cell
- * in a non-invasive DOM overlay (never mutating xterm.js buffer state),
- * and reconciles against actual PTY output as each frame renders.
+ * Renders keystrokes immediately at the cursor cell in a non-invasive DOM
+ * layer (never mutating the xterm.js buffer) and reconciles them against the
+ * real PTY output, so typing costs no round trip on a WAN link.
  *
- * Automatically disabled in alt-screen (vim/htop/TUI), password prompts
- * (echo_enabled === false), non-shell foreground commands, scrolled-up views,
- * or mid-line edits.
+ * Two modes:
+ *  - `shell`: normal screen with an interactive shell in the foreground and
+ *    tty ECHO on. Conservative: single printable chars, cursor must be at EOL,
+ *    the echoed prefix must match before the ink is retired.
+ *  - `tui`: alt-screen applications (pi, vim, htop, …). Raw mode means tty
+ *    ECHO is off, so that flag is ignored; ink is dropped as soon as the
+ *    application repaints the cursor row (which is when the real glyph lands)
+ *    or after a short expiry.
+ *
+ * Disabled while scrolled up, for control keys, and on links fast enough that
+ * the prediction would only show a double paint (RTT < 60 ms).
  */
 export class LocalEchoOverlay {
   private readonly term: Terminal;
   private readonly wrap: HTMLElement;
   private readonly el: HTMLElement;
 
-  private shellSafe = false;
+  private mode: Mode = "off";
   private rttMs = 0;
   private predicted = "";
+  // shell reconciliation state
   private baseLineText = "";
+  // tui reconciliation state
+  private tuiRowText = "";
   private baseRow = -1;
   private expireTimer: number | null = null;
   private metrics: CellMetrics | null = null;
@@ -52,10 +68,14 @@ export class LocalEchoOverlay {
   }
 
   public updateContext(altScreen: boolean, echoEnabled: boolean, fgCommand: string): void {
-    const safe = !altScreen && echoEnabled && isInteractiveShell(fgCommand);
-    this.shellSafe = safe;
-    if (!safe) {
+    const next: Mode = altScreen
+      ? "tui"
+      : echoEnabled && isInteractiveShell(fgCommand)
+        ? "shell"
+        : "off";
+    if (next !== this.mode) {
       this.clear();
+      this.mode = next;
     }
   }
 
@@ -70,16 +90,15 @@ export class LocalEchoOverlay {
     return this.predicted.length;
   }
 
-  /** Called synchronously right as user input is sent over WebSocket. */
+  /** Called synchronously right as user input is handed to the send queue. */
   public onUserInput(data: string): void {
-    // Only engage speculative overlay on noticeably high-RTT links (>= 60ms);
-    // on fast connections, native WebGL echo is already instant with zero subpixel jitter.
-    if (!this.shellSafe || this.rttMs < 60) {
+    // On fast links the native paint is already instant; prediction would only
+    // add a second, slightly different paint. Stay out of the way.
+    if (this.mode === "off" || this.rttMs < MIN_PREDICT_RTT_MS) {
       this.clear();
       return;
     }
 
-    // Handle Backspace smoothly while predicted characters are in flight
     if (data === "\x7f" || data === "\b") {
       if (this.predicted.length > 0) {
         this.predicted = this.predicted.slice(0, -1);
@@ -93,20 +112,18 @@ export class LocalEchoOverlay {
       return;
     }
 
-    if (data.length !== 1) {
+    // Control keys, escape sequences and pastes: let the real render answer.
+    if (data.length === 0 || /[\x00-\x1f\x7f]/.test(data)) {
       this.clear();
       return;
     }
-
-    const code = data.charCodeAt(0);
-    // Only predict printable ASCII (0x20..=0x7e)
-    if (code < 0x20 || code > 0x7e) {
+    if (this.mode === "shell" && data.length !== 1) {
       this.clear();
       return;
     }
 
     const buf = this.term.buffer.active;
-    if (buf.type !== "normal" || buf.viewportY < buf.baseY) {
+    if (this.mode === "shell" && (buf.type !== "normal" || buf.viewportY < buf.baseY)) {
       this.clear();
       return;
     }
@@ -118,27 +135,32 @@ export class LocalEchoOverlay {
       return;
     }
 
-    // Avoid line-wrap edge cases near right margin
-    if (buf.cursorX + this.predicted.length >= this.term.cols - 2) {
-      this.clear();
-      return;
-    }
-
     if (this.predicted.length === 0) {
-      // Only start predicting when cursor is at EOL
-      const fullText = curLine.translateToString(true);
-      const beforeCursor = curLine.translateToString(false, 0, buf.cursorX);
-      if (fullText.length > beforeCursor.trimEnd().length) {
-        return;
+      if (this.mode === "shell") {
+        // Only start predicting at end-of-line so edits never duplicate text.
+        const fullText = curLine.translateToString(true);
+        const beforeCursor = curLine.translateToString(false, 0, buf.cursorX);
+        if (fullText.length > beforeCursor.trimEnd().length) {
+          return;
+        }
+        this.baseLineText = beforeCursor;
+      } else {
+        // Snapshot the whole cursor row: the TUI repaint will change it.
+        this.tuiRowText = curLine.translateToString(true);
       }
-      this.baseLineText = beforeCursor;
       this.baseRow = absRow;
     } else if (absRow !== this.baseRow) {
       this.clear();
       return;
     }
 
-    this.predicted += data;
+    // Avoid painting past the right margin.
+    if (buf.cursorX + this.predicted.length + data.length > this.term.cols - 1) {
+      this.clear();
+      return;
+    }
+
+    this.predicted = (this.predicted + data).slice(0, MAX_PREDICT_CHARS);
     this.armExpireTimer();
     this.paint();
   }
@@ -148,46 +170,61 @@ export class LocalEchoOverlay {
     if (this.predicted.length === 0) return;
 
     const buf = this.term.buffer.active;
-    if (!this.shellSafe || buf.type !== "normal" || buf.viewportY < buf.baseY) {
-      this.clear();
+    if (this.mode === "shell") {
+      if (buf.type !== "normal" || buf.viewportY < buf.baseY) {
+        this.clear();
+        return;
+      }
+      const absRow = buf.baseY + buf.cursorY;
+      if (absRow !== this.baseRow) {
+        this.clear();
+        return;
+      }
+      const curLine = buf.getLine(absRow);
+      if (!curLine) {
+        this.clear();
+        return;
+      }
+      const curText = curLine.translateToString(false, 0, buf.cursorX);
+      if (!curText.startsWith(this.baseLineText)) {
+        this.clear();
+        return;
+      }
+      const echoed = curText.slice(this.baseLineText.length);
+      if (echoed.length === 0) {
+        // Output chunk did not echo our characters yet (e.g. control sequence).
+        return;
+      }
+      if (this.predicted.startsWith(echoed)) {
+        this.baseLineText = curText;
+        this.predicted = this.predicted.slice(echoed.length);
+        if (this.predicted.length === 0) {
+          this.clear();
+        } else {
+          this.armExpireTimer();
+          this.paint();
+        }
+      } else {
+        // Server echoed something different (completion rewrite, filter, …).
+        this.clear();
+      }
       return;
     }
 
+    // TUI: the application owns the screen. Drop the optimistic ink as soon as
+    // the cursor row is repainted (the real glyph has landed by then).
+    if (buf.type !== "alternate") {
+      this.clear();
+      return;
+    }
     const absRow = buf.baseY + buf.cursorY;
-    if (absRow !== this.baseRow) {
-      this.clear();
-      return;
-    }
-
     const curLine = buf.getLine(absRow);
     if (!curLine) {
       this.clear();
       return;
     }
-
-    const curText = curLine.translateToString(false, 0, buf.cursorX);
-    if (!curText.startsWith(this.baseLineText)) {
-      this.clear();
-      return;
-    }
-
-    const echoed = curText.slice(this.baseLineText.length);
-    if (echoed.length === 0) {
-      // Output chunk did not yet echo our characters (e.g., unrelated control seq)
-      return;
-    }
-
-    if (this.predicted.startsWith(echoed)) {
-      this.baseLineText = curText;
-      this.predicted = this.predicted.slice(echoed.length);
-      if (this.predicted.length === 0) {
-        this.clear();
-      } else {
-        this.armExpireTimer();
-        this.paint();
-      }
-    } else {
-      // Server echoed something different (e.g. shell completion/rewrite) -> defer to server
+    const rowText = curLine.translateToString(true);
+    if (absRow !== this.baseRow || rowText !== this.tuiRowText) {
       this.clear();
     }
   }
@@ -195,6 +232,7 @@ export class LocalEchoOverlay {
   public clear(): void {
     this.predicted = "";
     this.baseLineText = "";
+    this.tuiRowText = "";
     this.baseRow = -1;
     if (this.expireTimer !== null) {
       window.clearTimeout(this.expireTimer);
@@ -210,10 +248,11 @@ export class LocalEchoOverlay {
     if (this.expireTimer !== null) {
       window.clearTimeout(this.expireTimer);
     }
+    const ttl = this.mode === "tui" ? TUI_EXPIRE_MS : SHELL_EXPIRE_MS;
     this.expireTimer = window.setTimeout(() => {
       this.expireTimer = null;
       this.clear();
-    }, EXPIRE_MS);
+    }, ttl);
   }
 
   private getMetrics(): CellMetrics | null {
@@ -264,6 +303,7 @@ export class LocalEchoOverlay {
     this.el.style.lineHeight = `${m.cellHeight}px`;
     this.el.style.fontFamily = this.term.options.fontFamily || "monospace";
     this.el.style.fontSize = `${this.term.options.fontSize || 14}px`;
+    this.el.style.maxWidth = `${Math.max(0, m.cellWidth * this.predicted.length + 2)}px`;
     this.el.style.color = theme?.foreground || "#c0caf5";
     this.el.style.backgroundColor = theme?.background || "#131620";
     this.el.classList.remove("hidden");
