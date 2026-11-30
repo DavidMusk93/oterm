@@ -26,6 +26,8 @@ const textDecoder = new TextDecoder();
 export interface SessionInfo {
   id: string;
   name: string;
+  /** Server-side metadata revision (bumped by every accepted rename). */
+  name_rev?: number;
   cols: number;
   rows: number;
   alive: boolean;

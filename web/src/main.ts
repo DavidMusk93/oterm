@@ -28,6 +28,46 @@ const PENDING_INPUT_MAX_AGE_MS = 10_000;
 const INPUT_BATCH_MS = 12;
 const INPUT_CONTROL_RE = /[\x00-\x1f\x7f]/;
 const ACTIVE_SESSION_STORAGE_KEY = "oterm_active_session";
+/// Mirrors `MAX_SESSION_NAME_CHARS` on the server; the server still truncates and
+/// the canonical name from its response wins.
+const RENAME_MAX_CHARS = 48;
+/// Backoff for transient rename failures (network blip / 5xx), i.e. 3 attempts.
+const RENAME_RETRY_DELAYS_MS = [250, 750];
+
+/**
+ * A rename that has been applied optimistically and is being committed.
+ *
+ * ```text
+ *  user submits a name
+ *      -> renames.set(id, {target, confirmed})   optimistic UI, list overlay
+ *      -> PATCH /api/sessions/:id  (retry transient, no retry on 4xx)
+ *           ok        -> adopt canonical SessionInfo (name_rev), clear pending
+ *           401       -> lock + roll back
+ *           4xx       -> roll back + toast
+ *           net/5xx   -> retry, then roll back + toast
+ * ```
+ * While an entry exists, server pushes and list refreshes must not overwrite the
+ * optimistic name, otherwise a stale `session` frame silently reverts the rename.
+ */
+interface PendingRename {
+  id: string;
+  target: string;
+  /** Name the server last confirmed — the rollback target. */
+  confirmed: string;
+  attempt: number;
+  timer: number | null;
+  /** Last server-side explanation (5xx body), used for the final toast. */
+  lastError?: string;
+}
+
+/** Mirrors the server normalization: no control chars, single spaces, 48 chars. */
+function normalizeSessionName(raw: string): string {
+  const collapsed = raw
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return Array.from(collapsed).slice(0, RENAME_MAX_CHARS).join("").trim();
+}
 
 class OtermApp {
   private view!: OtermView;
@@ -70,6 +110,9 @@ class OtermApp {
   private lastCtx = { cwd: "", branch: "", proc: "" };
   private sheetOpen = false;
 
+  private renames = new Map<string, PendingRename>();
+  private toastTimer: number | null = null;
+
   // DOM elements
   private connDot = document.getElementById("conn-dot")!;
   private rttBadge = document.getElementById("rtt-badge")!;
@@ -82,6 +125,13 @@ class OtermApp {
   private sessionSheet = document.getElementById("session-sheet")!;
   private sheetList = document.getElementById("sheet-list")!;
   private sheetCount = document.getElementById("sheet-count")!;
+  private renameOverlay = document.getElementById("rename-overlay")!;
+  private renameForm = document.getElementById("rename-form") as HTMLFormElement;
+  private renameInput = document.getElementById("rename-input") as HTMLInputElement;
+  private renameTargetEl = document.getElementById("rename-target")!;
+  private renameHint = document.getElementById("rename-hint")!;
+  private renameCancel = document.getElementById("rename-cancel")!;
+  private toastEl = document.getElementById("toast")!;
   private btnLock = document.getElementById("btn-lock")!;
   private btnAcToggle = document.getElementById("btn-ac-toggle")!;
   private stickyPill = document.getElementById("sticky-history-pill")!;
@@ -656,13 +706,32 @@ class OtermApp {
   }
 
   private async refreshSessions(): Promise<void> {
-    const resp = await fetch("./api/sessions", { cache: "no-store" });
-    if (resp.status === 401) {
-      this.lockSession("Session locked after inactivity. Enter OTP to resume without losing terminal state.");
+    let data: { sessions?: SessionInfo[] };
+    try {
+      const resp = await fetch("./api/sessions", { cache: "no-store" });
+      if (resp.status === 401) {
+        this.lockSession(
+          "Session locked after inactivity. Enter OTP to resume without losing terminal state."
+        );
+        return;
+      }
+      if (!resp.ok) return;
+      data = (await resp.json()) as { sessions?: SessionInfo[] };
+    } catch {
+      // A failed list refresh must never wipe the names we already know.
       return;
     }
-    const data = (await resp.json()) as { sessions: SessionInfo[] };
-    this.sessions = data.sessions || [];
+    // Drop in-flight renames whose session vanished (killed elsewhere), then
+    // reconcile: a GET issued before a PATCH committed must not resurrect the
+    // old name, and optimistic names stay on top.
+    const incoming = data.sessions || [];
+    for (const [id, pending] of [...this.renames]) {
+      if (!incoming.some((s) => s.id === id)) {
+        if (pending.timer !== null) window.clearTimeout(pending.timer);
+        this.renames.delete(id);
+      }
+    }
+    this.reconcileSessions(incoming);
     if (!this.activeSessionId || !this.sessions.some((s) => s.id === this.activeSessionId)) {
       const changed = this.activeSessionId !== (this.sessions[0]?.id ?? null);
       this.activeSessionId = this.sessions[0]?.id ?? null;
@@ -692,6 +761,9 @@ class OtermApp {
   }
 
   private async deleteSession(id: string): Promise<void> {
+    const pending = this.renames.get(id);
+    if (pending?.timer != null) window.clearTimeout(pending.timer);
+    this.renames.delete(id);
     const resp = await fetch(`./api/sessions/${encodeURIComponent(id)}`, {
       method: "DELETE",
     });
@@ -918,17 +990,264 @@ class OtermApp {
   }
 
   private async renameSession(sess: SessionInfo): Promise<void> {
-    const next = window.prompt("Rename session:", sess.name);
-    if (!next || !next.trim()) return;
-    const r = await fetch(`./api/sessions/${encodeURIComponent(sess.id)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: next.trim() }),
-    });
-    if (r.ok) {
-      sess.name = next.trim();
-      this.renderSessions(true);
+    const typed = await this.openRenameDialog(sess);
+    if (typed === null) return;
+    const clean = normalizeSessionName(typed);
+    if (!clean) {
+      this.toast("Session name needs at least one printable character.");
+      return;
     }
+    if (clean === sess.name) return;
+    this.startRename(sess.id, clean);
+  }
+
+  /**
+   * Applies the name optimistically and starts the commit. The UI never waits on
+   * the network (rename must feel instant), but it also never *lies*: every
+   * failure mode ends in a rollback plus a visible toast.
+   */
+  private startRename(id: string, target: string): void {
+    const known = this.sessions.find((s) => s.id === id);
+    if (!known) return;
+    const previous = this.renames.get(id);
+    if (previous?.timer != null) window.clearTimeout(previous.timer);
+    this.renames.set(id, {
+      id,
+      target,
+      confirmed: previous?.confirmed ?? known.name,
+      attempt: 0,
+      timer: null,
+    });
+    this.applyRenameOverlay();
+    this.renderSessions(true);
+    void this.flushRename(id);
+  }
+
+  private async flushRename(id: string): Promise<void> {
+    const pending = this.renames.get(id);
+    if (!pending) return;
+
+    let resp: Response | null = null;
+    try {
+      resp = await fetch(`./api/sessions/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: pending.target }),
+      });
+    } catch {
+      resp = null;
+    }
+    // A newer rename for this id owns the transaction now.
+    if (this.renames.get(id) !== pending) return;
+
+    if (resp?.ok) {
+      const info = (await resp.json().catch(() => null)) as SessionInfo | null;
+      this.renames.delete(id);
+      if (info) this.mergeSessionInfo(info, true);
+      this.renderSessions(true);
+      return;
+    }
+
+    if (resp && resp.status === 401) {
+      this.rollbackRename(id, "Rename failed: terminal locked.");
+      this.lockSession(
+        "Session locked after inactivity. Your terminal is untouched — enter OTP to resume."
+      );
+      return;
+    }
+
+    if (resp && resp.status < 500) {
+      // Permanent (bad name, session gone): retrying cannot help.
+      let message = `HTTP ${resp.status}`;
+      try {
+        const body = (await resp.json()) as { error?: string; message?: string };
+        message = body.message || body.error || message;
+      } catch {
+        // keep the status code
+      }
+      this.rollbackRename(id, `Rename failed: ${message}`);
+      return;
+    }
+
+    // Network error or 5xx: transient, retry with backoff before giving up.
+    if (resp) {
+      try {
+        const body = (await resp.json()) as { message?: string; error?: string };
+        pending.lastError = body.message || body.error;
+      } catch {
+        pending.lastError = `HTTP ${resp.status}`;
+      }
+    }
+    if (pending.attempt < RENAME_RETRY_DELAYS_MS.length) {
+      const delay = RENAME_RETRY_DELAYS_MS[pending.attempt];
+      pending.attempt += 1;
+      pending.timer = window.setTimeout(() => {
+        pending.timer = null;
+        void this.flushRename(id);
+      }, delay);
+      return;
+    }
+    this.rollbackRename(
+      id,
+      pending.lastError
+        ? `Rename failed: ${pending.lastError}`
+        : "Rename failed: server unreachable. Name restored."
+    );
+  }
+
+  private rollbackRename(id: string, message: string): void {
+    const pending = this.renames.get(id);
+    if (!pending) return;
+    if (pending.timer !== null) window.clearTimeout(pending.timer);
+    this.renames.delete(id);
+    const sess = this.sessions.find((s) => s.id === id);
+    if (sess) sess.name = pending.confirmed;
+    this.renderSessions(true);
+    this.toast(message);
+    // The failure may have happened AFTER the server committed (lost response),
+    // so re-read the authoritative list instead of trusting the rollback alone.
+    if (this.authenticated) void this.refreshSessions();
+  }
+
+  /** Re-applies optimistic names on top of a server-provided list. */
+  private applyRenameOverlay(): void {
+    for (const [id, pending] of this.renames) {
+      const sess = this.sessions.find((s) => s.id === id);
+      if (sess) sess.name = pending.target;
+    }
+  }
+
+  /**
+   * Merges a server list into the local cache without losing newer names.
+   * `refreshSessions()` replaces the list wholesale; a GET that was already in
+   * flight when a rename committed carries the old name and used to revert it.
+   */
+  private reconcileSessions(incoming: SessionInfo[]): void {
+    const previous = new Map(this.sessions.map((s) => [s.id, s]));
+    this.sessions = incoming.map((next) =>
+      this.mergeOne(previous.get(next.id), next, this.renames.get(next.id))
+    );
+  }
+
+  /**
+   * Name is versioned by `name_rev` (an in-flight optimistic rename wins until
+   * its PATCH resolves); every other field is last-write-wins.
+   */
+  private mergeOne(
+    current: SessionInfo | undefined,
+    incoming: SessionInfo,
+    pending: PendingRename | undefined
+  ): SessionInfo {
+    if (!current) return incoming;
+    const merged: SessionInfo = { ...current, ...incoming };
+    const knownRev = current.name_rev ?? 0;
+    if (pending) {
+      merged.name = pending.target;
+      merged.name_rev = knownRev;
+    } else if (knownRev > (incoming.name_rev ?? 0)) {
+      // Stale snapshot: keep the newer name, accept whatever else it updated.
+      merged.name = current.name;
+      merged.name_rev = knownRev;
+    }
+    return merged;
+  }
+
+  /**
+   * Merges one authoritative `SessionInfo` into the list (WS `session` frames and
+   * rename responses), so neither a push that raced an in-flight PATCH nor an
+   * out-of-order frame can visually revert a rename.
+   */
+  private mergeSessionInfo(info: SessionInfo, fromOwnWrite = false): void {
+    const idx = this.sessions.findIndex((s) => s.id === info.id);
+    if (idx < 0) return;
+    const pending = fromOwnWrite ? undefined : this.renames.get(info.id);
+    this.sessions[idx] = this.mergeOne(this.sessions[idx], info, pending);
+    this.renderSessions();
+  }
+
+  /**
+   * Asks for a session name in an in-DOM dialog instead of `window.prompt`.
+   * Native prompts can be suppressed by the browser ("prevent this page from
+   * creating additional dialogs"), are blocked in some mobile/PWA contexts and
+   * return `null` with no signal — which is how a rename used to just not
+   * happen. This always resolves exactly once: submit -> string, cancel -> null.
+   */
+  private openRenameDialog(sess: SessionInfo): Promise<string | null> {
+    const overlay = this.renameOverlay;
+    const input = this.renameInput;
+    this.renameTargetEl.textContent = `${sess.name} · ${sess.id.slice(0, 6)}`;
+    input.value = sess.name;
+    this.renameHint.classList.add("hidden");
+    overlay.classList.remove("hidden");
+    overlay.setAttribute("aria-hidden", "false");
+
+    return new Promise<string | null>((resolve) => {
+      let settled = false;
+      const onKey = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          finish(null);
+        }
+      };
+      const onBackdrop = (ev: MouseEvent) => {
+        if (ev.target === overlay) finish(null);
+      };
+      const onSubmit = (ev: Event) => {
+        ev.preventDefault();
+        finish(input.value);
+      };
+      const onCancel = (ev: Event) => {
+        ev.preventDefault();
+        finish(null);
+      };
+      const onInput = () => {
+        const clean = normalizeSessionName(input.value);
+        const over =
+          Array.from(input.value.replace(/[\u0000-\u001f\u007f]/g, "").trim()).length >
+          RENAME_MAX_CHARS;
+        const hint = !clean
+          ? "Name cannot be empty."
+          : over
+            ? `Trimmed to ${RENAME_MAX_CHARS} characters.`
+            : "";
+        this.renameHint.textContent = hint;
+        this.renameHint.classList.toggle("hidden", hint.length === 0);
+      };
+      const finish = (value: string | null) => {
+        if (settled) return;
+        settled = true;
+        overlay.classList.add("hidden");
+        overlay.setAttribute("aria-hidden", "true");
+        this.renameForm.removeEventListener("submit", onSubmit);
+        this.renameCancel.removeEventListener("click", onCancel);
+        overlay.removeEventListener("mousedown", onBackdrop);
+        document.removeEventListener("keydown", onKey, true);
+        input.removeEventListener("input", onInput);
+        this.view?.focus();
+        resolve(value);
+      };
+      this.renameForm.addEventListener("submit", onSubmit);
+      this.renameCancel.addEventListener("click", onCancel);
+      overlay.addEventListener("mousedown", onBackdrop);
+      document.addEventListener("keydown", onKey, true);
+      input.addEventListener("input", onInput);
+      window.setTimeout(() => {
+        input.focus();
+        input.select();
+      }, 20);
+    });
+  }
+
+  private toast(message: string): void {
+    this.toastEl.textContent = message;
+    this.toastEl.classList.remove("hidden");
+    if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+    this.toastTimer = window.setTimeout(() => {
+      this.toastEl.classList.add("hidden");
+      this.toastTimer = null;
+    }, 3000);
   }
 
   private connectWs(): void {
@@ -1019,11 +1338,7 @@ class OtermApp {
           break;
         }
         case "session": {
-          const idx = this.sessions.findIndex((s) => s.id === frame.info.id);
-          if (idx >= 0) {
-            this.sessions[idx] = frame.info;
-            this.renderSessions();
-          }
+          this.mergeSessionInfo(frame.info);
           break;
         }
         case "auth_lock":
