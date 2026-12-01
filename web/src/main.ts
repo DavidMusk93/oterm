@@ -41,7 +41,7 @@ const RENAME_MAX_CHARS = 48;
 const RENAME_RETRY_DELAYS_MS = [250, 750];
 /// Debounce for writing the rendered screen to the device cache. Serializing is
 /// cheap but not free, and a busy session would otherwise serialize constantly.
-const CACHE_SAVE_DEBOUNCE_MS = 1500;
+const CACHE_SAVE_DEBOUNCE_MS = 800;
 /// In-memory copies so switching between recent sessions needs no disk read.
 const CACHE_MEMORY_ENTRIES = 3;
 
@@ -821,7 +821,7 @@ class OtermApp {
     }
     this.lastSeqBySession.delete(id);
     this.sessionCache.delete(id);
-    void dropSessionCache(id);
+    void dropSessionCache(this.cacheKey(id));
     await this.refreshSessions();
     this.lastSentSize = "";
     if (this.activeSessionId) {
@@ -836,7 +836,10 @@ class OtermApp {
       return;
     }
     this.flushInput();
+    // Persist the outgoing screen under its own id *before* switching, so a
+    // reload right after a switch still finds a cache entry.
     this.captureSessionCache(this.activeSessionId);
+    this.persistSessionCache(this.activeSessionId);
     this.activeSessionId = id;
     localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, id);
     this.localEcho?.clear();
@@ -1443,8 +1446,9 @@ class OtermApp {
   private async restoreCachedSession(): Promise<void> {
     const id = this.activeSessionId;
     if (!id) return;
-    const entry = await loadSessionCache(id);
-    if (!entry || entry.id !== id) return;
+    const key = this.cacheKey(id);
+    const entry = await loadSessionCache(key);
+    if (!entry || entry.id !== key) return;
     this.view.restore(entry.data);
     const seq = BigInt(entry.seq);
     this.lastSeqBySession.set(id, seq);
@@ -1482,10 +1486,24 @@ class OtermApp {
     const id = this.activeSessionId;
     if (!id || !this.authenticated) return;
     this.captureSessionCache(id);
+    this.persistSessionCache(id);
+  }
+
+  /**
+   * Cache key: one origin (e.g. xyz69.top) can serve several backends under
+   * different paths (/oterm-sg, /oterm-cn), so scope the entry to the path.
+   */
+  private cacheKey(id: string): string {
+    return `${location.pathname.replace(/\/+$/, "")}#${id}`;
+  }
+
+  /** Writes one already-captured screen to IndexedDB (never re-serializes). */
+  private persistSessionCache(id: string | null): void {
+    if (!id) return;
     const entry = this.sessionCache.get(id);
     if (!entry) return;
     void saveSessionCache({
-      id,
+      id: this.cacheKey(id),
       seq: entry.seq.toString(),
       data: entry.data,
       cols: this.view?.term.cols ?? 0,
