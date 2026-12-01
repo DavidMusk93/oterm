@@ -14,6 +14,12 @@ import { OtermView } from "./terminal";
 import { initMobileSupport, initTouchScroll, type MobileController } from "./mobile";
 import { AutocompleteController } from "./autocomplete";
 import { LocalEchoOverlay, isInteractiveShell } from "./local_echo";
+import {
+  MAX_CACHE_BYTES,
+  dropSessionCache,
+  loadSessionCache,
+  saveSessionCache,
+} from "./persist";
 
 const WS_CLOSE_AUTH_EXPIRED = 4401;
 const PING_INTERVAL_MS = 10_000;
@@ -33,6 +39,11 @@ const ACTIVE_SESSION_STORAGE_KEY = "oterm_active_session";
 const RENAME_MAX_CHARS = 48;
 /// Backoff for transient rename failures (network blip / 5xx), i.e. 3 attempts.
 const RENAME_RETRY_DELAYS_MS = [250, 750];
+/// Debounce for writing the rendered screen to the device cache. Serializing is
+/// cheap but not free, and a busy session would otherwise serialize constantly.
+const CACHE_SAVE_DEBOUNCE_MS = 1500;
+/// In-memory copies so switching between recent sessions needs no disk read.
+const CACHE_MEMORY_ENTRIES = 3;
 
 /**
  * A rename that has been applied optimistically and is being committed.
@@ -110,6 +121,10 @@ class OtermApp {
   private lastCtx = { cwd: "", branch: "", proc: "" };
   private sheetOpen = false;
 
+  /// Device-local screen cache: id -> serialized screen + the byte offset it
+  /// corresponds to. Purely a head start; a server snapshot always wins.
+  private sessionCache = new Map<string, { data: string; seq: bigint }>();
+  private cacheSaveTimer: number | null = null;
   private renames = new Map<string, PendingRename>();
   private toastTimer: number | null = null;
 
@@ -180,6 +195,7 @@ class OtermApp {
       onAck: (endSeq, byteCount) => {
         if (this.activeSessionId) {
           this.lastSeqBySession.set(this.activeSessionId, endSeq);
+          this.scheduleCacheSave();
         }
         this.queueAck(endSeq, byteCount);
       },
@@ -251,6 +267,10 @@ class OtermApp {
       },
     });
 
+    // Paint this device's cached screen before the network is even touched, so a
+    // reload/return does not start from a blank terminal + full snapshot.
+    await this.restoreCachedSession();
+
     this.bindUI();
     this.bindActivityListeners();
 
@@ -277,11 +297,16 @@ class OtermApp {
         // repaint instead of leaving a blank or DOM-rendered grid behind.
         this.view?.handleVisibility(true);
       } else {
-        // Never leave the last keystroke sitting in the batch buffer.
+        // Never leave the last keystroke sitting in the batch buffer, and take a
+        // cache snapshot while the page is still allowed to do work.
         this.flushInput();
+        this.flushSessionCache();
       }
     });
-    window.addEventListener("pagehide", () => this.flushInput());
+    window.addEventListener("pagehide", () => {
+      this.flushInput();
+      this.flushSessionCache();
+    });
 
     await this.checkAuthStatus();
   }
@@ -795,6 +820,8 @@ class OtermApp {
       return;
     }
     this.lastSeqBySession.delete(id);
+    this.sessionCache.delete(id);
+    void dropSessionCache(id);
     await this.refreshSessions();
     this.lastSentSize = "";
     if (this.activeSessionId) {
@@ -809,6 +836,7 @@ class OtermApp {
       return;
     }
     this.flushInput();
+    this.captureSessionCache(this.activeSessionId);
     this.activeSessionId = id;
     localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, id);
     this.localEcho?.clear();
@@ -820,8 +848,16 @@ class OtermApp {
     this.lastSentSize = "";
     this.renderSessions();
     this.closeSessionSheet();
-    // Force full snapshot when switching tabs into the shared xterm view
-    this.attachActiveSession(true);
+    // One xterm view is shared by all sessions: either paint this device's cached
+    // screen and ask only for the missing bytes, or fall back to a full snapshot.
+    const cached = this.sessionCache.get(id);
+    if (cached) {
+      this.view.restore(cached.data);
+      this.lastSeqBySession.set(id, cached.seq);
+      this.attachActiveSession(false);
+    } else {
+      this.attachActiveSession(true);
+    }
     this.view.focus();
   }
 
@@ -1399,10 +1435,74 @@ class OtermApp {
     };
   }
 
+  /**
+   * Restores the last active session's screen from this device's cache.
+   * Runs before the socket connects; the subsequent attach replays only the bytes
+   * that arrived after the cached offset (or a snapshot, which overwrites this).
+   */
+  private async restoreCachedSession(): Promise<void> {
+    const id = this.activeSessionId;
+    if (!id) return;
+    const entry = await loadSessionCache(id);
+    if (!entry || entry.id !== id) return;
+    this.view.restore(entry.data);
+    const seq = BigInt(entry.seq);
+    this.lastSeqBySession.set(id, seq);
+    this.sessionCache.set(id, { data: entry.data, seq });
+  }
+
+  /** Serializes the given session's screen into the in-memory cache. */
+  private captureSessionCache(id: string | null): void {
+    if (!id) return;
+    const data = this.view?.serialize() ?? "";
+    if (!data || data.length > MAX_CACHE_BYTES) return;
+    this.sessionCache.delete(id);
+    this.sessionCache.set(id, { data, seq: this.lastSeqBySession.get(id) ?? 0n });
+    while (this.sessionCache.size > CACHE_MEMORY_ENTRIES) {
+      const oldest = this.sessionCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.sessionCache.delete(oldest);
+    }
+  }
+
+  private scheduleCacheSave(): void {
+    if (this.cacheSaveTimer !== null) return;
+    this.cacheSaveTimer = window.setTimeout(() => {
+      this.cacheSaveTimer = null;
+      this.flushSessionCache();
+    }, CACHE_SAVE_DEBOUNCE_MS);
+  }
+
+  /** Persists the active session's screen (memory + IndexedDB). */
+  private flushSessionCache(): void {
+    if (this.cacheSaveTimer !== null) {
+      window.clearTimeout(this.cacheSaveTimer);
+      this.cacheSaveTimer = null;
+    }
+    const id = this.activeSessionId;
+    if (!id || !this.authenticated) return;
+    this.captureSessionCache(id);
+    const entry = this.sessionCache.get(id);
+    if (!entry) return;
+    void saveSessionCache({
+      id,
+      seq: entry.seq.toString(),
+      data: entry.data,
+      cols: this.view?.term.cols ?? 0,
+      rows: this.view?.term.rows ?? 0,
+      savedAt: Date.now(),
+    });
+  }
+
   private attachActiveSession(forceFullSnapshot: boolean): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.activeSessionId) {
       return;
     }
+    // Note: a cached offset from a *previous* server process (page cached, then
+    // oterm restarted so the byte ring starts at 0 again) is detected server-side:
+    // `slice_from` answers a full snapshot for any offset ahead of its own end_seq.
+    // No client-side epoch heuristic is needed (and a stale `sessions[].end_seq`
+    // made that heuristic false-positive on busy sessions).
     const { cols, rows } = this.view.fitNow();
     const lastSeq = forceFullSnapshot
       ? 0n

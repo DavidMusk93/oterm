@@ -1,6 +1,7 @@
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
+import { SerializeAddon } from "@xterm/addon-serialize";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SearchAddon } from "@xterm/addon-search";
@@ -177,6 +178,7 @@ export class OtermView {
   public readonly term: Terminal;
   private readonly fitAddon = new FitAddon();
   private readonly searchAddon = new SearchAddon();
+  private readonly serializeAddon = new SerializeAddon();
   private webglAddon: WebglAddon | null = null;
   private webglLosses = 0;
   private webglRecoveryTimer: number | null = null;
@@ -226,6 +228,7 @@ export class OtermView {
     this.term.unicode.activeVersion = "11";
     this.term.loadAddon(new WebLinksAddon());
     this.term.loadAddon(this.searchAddon);
+    this.term.loadAddon(this.serializeAddon);
     this.term.loadAddon(new ClipboardAddon());
 
     this.term.open(container);
@@ -395,6 +398,32 @@ export class OtermView {
       this.term.paste(text);
     } catch {
       // Clipboard permission denied
+    }
+  }
+
+  /**
+   * Reproduces the current screen (ANSI) so a device can paint it from its own
+   * cache instead of waiting for a server `capture-pane` snapshot.
+   * Capped: the cache is a head start, not a transcript.
+   */
+  public serialize(scrollbackLines?: number): string {
+    try {
+      return this.serializeAddon.serialize({
+        scrollback: scrollbackLines ?? (this.coarsePointer ? 400 : 1500),
+      });
+    } catch {
+      return "";
+    }
+  }
+
+  /** Paints a cached serialization. Modes (mouse/paste) are kept as they are. */
+  public restore(serialized: string): void {
+    if (!serialized) return;
+    try {
+      this.term.clear();
+      this.term.write(serialized);
+    } catch {
+      // A corrupt cache must never break the session: the server snapshot wins.
     }
   }
 

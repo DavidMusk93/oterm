@@ -94,9 +94,22 @@ impl SeqRingBuffer {
         max_full_snapshot: usize,
         max_delta_bytes: usize,
     ) -> ReplaySlice {
-        if last_seq >= self.end_seq {
+        if last_seq == self.end_seq {
             return ReplaySlice::UpToDate {
                 end_seq: self.end_seq,
+            };
+        }
+
+        if last_seq > self.end_seq {
+            // A live client can never be ahead of the server. This happens when a
+            // resumed offset was cached by the browser against a *previous* server
+            // process (byte ring restarted at 0). Answering UpToDate would pin a
+            // stale screen forever, so collapse to a full snapshot instead.
+            let skip = self.total_bytes.saturating_sub(max_full_snapshot);
+            let data = self.collect_skipping(skip);
+            return ReplaySlice::FullSnapshot {
+                end_seq: self.end_seq,
+                data,
             };
         }
 
@@ -180,6 +193,25 @@ mod tests {
             ReplaySlice::FullSnapshot { end_seq, data } => {
                 assert_eq!(end_seq, 5012);
                 assert_eq!(data.len(), 4096);
+            }
+            other => panic!("expected FullSnapshot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn client_offset_ahead_of_server_is_never_up_to_date() {
+        let mut ring = SeqRingBuffer::new(64 * 1024);
+        ring.push(Bytes::from_static(b"hello"));
+        // Exact match is still a no-op.
+        assert_eq!(
+            ring.slice_from(5),
+            ReplaySlice::UpToDate { end_seq: 5 }
+        );
+        // A cached offset from a previous server process forces a snapshot.
+        match ring.slice_from(9999) {
+            ReplaySlice::FullSnapshot { end_seq, data } => {
+                assert_eq!(end_seq, 5);
+                assert_eq!(&data[..], b"hello");
             }
             other => panic!("expected FullSnapshot, got {other:?}"),
         }

@@ -1,0 +1,113 @@
+// Device-local terminal cache.
+//
+// Why: oterm only remembered *preferences* (theme, font, active session id). The
+// terminal itself lives on the server, so every attach — a reload, a session
+// switch, or the same user opening the page on another device — started from
+// `term.reset()` + a full `capture-pane` snapshot. Measured on the live d2
+// backend (iPhone 13 viewport): each of those events was exactly 1 fullReset
+// chunk + 1 `term.reset()`, and a shell with history ships 15–35 KiB per event.
+//
+// This cache stores the rendered screen (xterm serialization) together with the
+// byte offset it corresponds to, per browser, so:
+//   * a reload paints immediately from disk and then only receives the delta;
+//   * switching back to a session costs no server round-trip and no reset;
+//   * each device keeps its own cache (phones and desktops never fight).
+//
+// Correctness rules:
+//   * the cache is *only* a head start — a server snapshot always overwrites it;
+//   * `seq` is the parsed byte offset at save time; if it is greater than the
+//     session's `end_seq` (server restarted, ring reset) the cache is discarded;
+//   * anything over the size cap, corrupt, or older than the TTL is ignored.
+
+const DB_NAME = "oterm";
+const DB_VERSION = 1;
+const STORE = "session-cache";
+const TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Serialized screens above this are not worth the quota/parse cost. */
+export const MAX_CACHE_BYTES = 512 * 1024;
+const MAX_ENTRIES = 4;
+
+export interface SessionCacheEntry {
+  id: string;
+  /** Parsed byte offset (last endSeq applied to the buffer), as a decimal string. */
+  seq: string;
+  /** xterm serialization (ANSI text that reproduces the screen). */
+  data: string;
+  cols: number;
+  rows: number;
+  savedAt: number;
+}
+
+function openDb(): Promise<IDBDatabase | null> {
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE)) {
+          db.createObjectStore(STORE, { keyPath: "id" });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null); // private mode / indexedDB disabled: run without a cache
+    }
+  });
+}
+
+function tx<T>(mode: IDBTransactionMode, fn: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | null> {
+  return openDb().then(
+    (db) =>
+      new Promise<T | null>((resolve) => {
+        if (!db) return resolve(null);
+        try {
+          const t = db.transaction(STORE, mode);
+          const req = fn(t.objectStore(STORE));
+          req.onsuccess = () => resolve(req.result ?? null);
+          req.onerror = () => resolve(null);
+          t.oncomplete = () => db.close();
+        } catch {
+          resolve(null);
+        }
+      })
+  );
+}
+
+export async function loadSessionCache(id: string): Promise<SessionCacheEntry | null> {
+  const entry = await tx<SessionCacheEntry>("readonly", (s) => s.get(id));
+  if (!entry || typeof entry.data !== "string" || typeof entry.seq !== "string") return null;
+  if (Date.now() - (entry.savedAt ?? 0) > TTL_MS) return null;
+  if (entry.data.length > MAX_CACHE_BYTES) return null;
+  return entry;
+}
+
+export async function saveSessionCache(entry: SessionCacheEntry): Promise<void> {
+  if (entry.data.length > MAX_CACHE_BYTES) return;
+  await tx("readwrite", (s) => s.put(entry));
+  await pruneSessionCache();
+}
+
+export async function dropSessionCache(id: string): Promise<void> {
+  await tx("readwrite", (s) => s.delete(id));
+}
+
+/** Keeps the newest MAX_ENTRIES entries; stale/corrupt rows are removed. */
+async function pruneSessionCache(): Promise<void> {
+  const all = await tx<SessionCacheEntry[]>("readonly", (s) => s.getAll());
+  if (!all || all.length <= MAX_ENTRIES) return;
+  const now = Date.now();
+  const stale = all
+    .filter((e) => !e || typeof e.savedAt !== "number" || now - e.savedAt > TTL_MS)
+    .map((e) => e?.id)
+    .filter((id): id is string => typeof id === "string");
+  const byAge = all
+    .filter((e) => e && typeof e.savedAt === "number")
+    .sort((a, b) => b.savedAt - a.savedAt)
+    .slice(MAX_ENTRIES)
+    .map((e) => e.id);
+  for (const id of [...stale, ...byAge]) {
+    await tx("readwrite", (s) => s.delete(id));
+  }
+}
