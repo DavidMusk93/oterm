@@ -129,3 +129,40 @@ control-group kill mode later.
   `source-file` it — never to oterm's Rust code.
 - oterm's auth sessions are in-memory: restarting oterm always requires a fresh
   OTP in the browser. Terminal sessions are unaffected by design.
+
+## Three instances, one build
+
+`oterm` runs in **three** places and all three must carry the same binary and the
+same `web/dist` (the assets are embedded in the binary):
+
+| public URL | host | label | unit / socket | notes |
+| --- | --- | --- | --- | --- |
+| `https://xyz69.top/oterm/` | VPS `cc` | `cc` | `oterm.service`, `-L oterm` | the original entry; **easy to forget** |
+| `https://xyz69.top/oterm-sg/` | `sg_d` | `sg_d` | `oterm.service`, `-L oterm` | built here (musl), via d2 tunnel |
+| `https://xyz69.top/oterm-cn/` | `d2` | `d2-cn` | `oterm.service`, `-L oterm-cn` | binary copied from sg_d |
+
+`sg_d -> VPS:22` is blocked, so the VPS is updated **through the Mac**:
+
+```bash
+scp sg_d:/usr/local/bin/oterm /tmp/oterm-vps
+scp /tmp/oterm-vps cc:/tmp/oterm.new
+ssh cc 'b=$(tmux -L oterm display-message -p "#{pid}");
+        install -m 0755 /tmp/oterm.new /usr/local/bin/.oterm.new &&
+        mv -f /usr/local/bin/.oterm.new /usr/local/bin/oterm &&
+        systemctl restart oterm; sleep 2;
+        echo "server $b -> $(tmux -L oterm display-message -p \"#{pid}\")"'
+```
+
+A stale instance is indistinguishable from a bug in the current build: on
+2026-12-01 `xyz69.top/oterm` was two releases behind and still shipped the client
+that wedged the OTP field ("cannot input the OTP" on sg_d — it was not sg_d).
+
+Verify after every deploy (all three must print the same hashes):
+
+```bash
+for u in oterm oterm-sg oterm-cn; do
+  printf '%-12s ' "$u"; curl -s "https://xyz69.top/$u/app.js" | md5sum
+done
+md5sum web/dist/app.js
+ssh cc 'md5sum /usr/local/bin/oterm'; ssh sg_d 'md5sum /usr/local/bin/oterm'; ssh d2 'md5sum /usr/local/bin/oterm'
+```
