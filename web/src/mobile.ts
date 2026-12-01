@@ -147,3 +147,97 @@ export function initMobileSupport(
     },
   };
 }
+
+/**
+ * Touch-drag scrolling for the terminal.
+ *
+ * Why this exists: once tmux owns the mouse (project config `mouse on`, so the
+ * client is in mouse-tracking mode after the snapshot preamble), xterm stops
+ * treating a finger drag as "scroll my local buffer" — it would have to send
+ * mouse events, which it only does for wheel/trackpad input. A real swipe on a
+ * phone therefore did nothing at all (measured: `#{pane_in_mode}` stayed 0).
+ *
+ * The fix is to own the gesture here: a >=10 px vertical drag is converted into
+ * SGR wheel reports, exactly what a mouse wheel would have produced, so tmux's
+ * WheelUpPane binding enters copy-mode and the 100k-line history is reachable
+ * with a finger. Taps are untouched (no drag => no interception), and the
+ * browser's own scrolling is suppressed only while a drag is in progress.
+ */
+export interface TouchScrollOptions {
+  element: HTMLElement;
+  /** True when the terminal is in mouse-tracking mode (i.e. tmux owns the mouse). */
+  mouseMode: () => boolean;
+  /** Cell geometry of the grid inside `element`. */
+  cellSize: () => { width: number; height: number };
+  /** Sends one wheel report: `up` = earlier lines. */
+  onWheel: (up: boolean, col: number, row: number) => void;
+}
+
+export function initTouchScroll(opts: TouchScrollOptions): () => void {
+  const { element } = opts;
+  const DRAG_START_PX = 10;
+  let startY = 0;
+  let lastY = 0;
+  let dragging = false;
+  let acc = 0;
+
+  const stop = (ev: TouchEvent) => {
+    if (dragging) {
+      // A drag is not a tap: never let it reach xterm's click handling.
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
+    dragging = false;
+    acc = 0;
+  };
+
+  const onStart = (ev: TouchEvent) => {
+    if (ev.touches.length !== 1) {
+      dragging = false;
+      return;
+    }
+    startY = lastY = ev.touches[0].clientY;
+    dragging = false;
+    acc = 0;
+  };
+
+  const onMove = (ev: TouchEvent) => {
+    if (ev.touches.length !== 1) return;
+    if (!opts.mouseMode()) return; // DOM-owned scrollback: let xterm handle it
+    const y = ev.touches[0].clientY;
+    const dyTotal = y - startY;
+    if (!dragging) {
+      if (Math.abs(dyTotal) < DRAG_START_PX) return;
+      dragging = true;
+    }
+    ev.preventDefault();
+    const dy = y - lastY;
+    lastY = y;
+    const { width, height } = opts.cellSize();
+    if (width <= 0 || height <= 0) return;
+    acc += dy;
+    // One wheel report per cell of movement (≈ one line of history).
+    const step = Math.max(8, height);
+    while (Math.abs(acc) >= step) {
+      const up = acc > 0; // finger down => earlier lines (like a trackpad)
+      acc -= up ? step : -step;
+      const rect = element.getBoundingClientRect();
+      const t = ev.touches[0];
+      const col = Math.max(1, Math.min(999, Math.floor((t.clientX - rect.left) / width) + 1));
+      const row = Math.max(1, Math.min(999, Math.floor((t.clientY - rect.top) / height) + 1));
+      opts.onWheel(up, col, row);
+    }
+  };
+
+  element.addEventListener("touchstart", onStart, { passive: true });
+  element.addEventListener("touchmove", onMove, { passive: false });
+  element.addEventListener("touchend", stop, { passive: false });
+  element.addEventListener("touchcancel", stop, { passive: false });
+
+  return () => {
+    element.removeEventListener("touchstart", onStart);
+    element.removeEventListener("touchmove", onMove);
+    element.removeEventListener("touchend", stop);
+    element.removeEventListener("touchcancel", stop);
+  };
+}

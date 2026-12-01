@@ -11,7 +11,7 @@ import {
   type SessionInfo,
 } from "./protocol";
 import { OtermView } from "./terminal";
-import { initMobileSupport, type MobileController } from "./mobile";
+import { initMobileSupport, initTouchScroll, type MobileController } from "./mobile";
 import { AutocompleteController } from "./autocomplete";
 import { LocalEchoOverlay, isInteractiveShell } from "./local_echo";
 
@@ -230,6 +230,26 @@ class OtermApp {
         },
       }
     );
+
+    // Finger drags drive tmux copy-mode when tmux owns the mouse (see the
+    // project-level `mouse on` config): a swipe then scrolls 100k lines of
+    // history instead of doing nothing.
+    initTouchScroll({
+      element: document.getElementById("terminal-wrap")!,
+      mouseMode: () => this.view.term.modes.mouseTrackingMode !== "none",
+      cellSize: () => {
+        const screen = document.querySelector<HTMLElement>(".xterm-screen");
+        const term = this.view.term;
+        if (!screen || !term.cols || !term.rows) return { width: 0, height: 0 };
+        const r = screen.getBoundingClientRect();
+        return { width: r.width / term.cols, height: r.height / term.rows };
+      },
+      onWheel: (up, col, row) => {
+        // SGR mouse wheel reports (button 64 = up, 65 = down); same path a
+        // trackpad/wheel takes, which tmux maps to WheelUpPane/WheelDownPane.
+        this.sendInput(`\x1b[<${up ? 64 : 65};${col};${row}M`);
+      },
+    });
 
     this.bindUI();
     this.bindActivityListeners();
