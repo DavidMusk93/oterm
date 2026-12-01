@@ -29,10 +29,15 @@ const MAX_ENTRIES = 4;
 
 export interface SessionCacheEntry {
   id: string;
-  /** Parsed byte offset (last endSeq applied to the buffer), as a decimal string. */
+  /** Byte offset the snapshot ends at (the server's own `end_seq`). */
   seq: string;
-  /** xterm serialization (ANSI text that reproduces the screen). */
-  data: string;
+  /**
+   * The raw bytes of a server snapshot (`capture-pane` replay). Only
+   * server-authored state is cached: a locally serialized screen can disagree
+   * with the pane (reflow, prediction, mid-write capture) and replaying it
+   * duplicates or re-wraps lines.
+   */
+  data: Uint8Array;
   cols: number;
   rows: number;
   /** Lines scrolled up from the bottom, so the reading position survives too. */
@@ -79,7 +84,7 @@ function tx<T>(mode: IDBTransactionMode, fn: (store: IDBObjectStore) => IDBReque
 
 export async function loadSessionCache(id: string): Promise<SessionCacheEntry | null> {
   const entry = await tx<SessionCacheEntry>("readonly", (s) => s.get(id));
-  if (!entry || typeof entry.data !== "string" || typeof entry.seq !== "string") return null;
+  if (!entry || !(entry.data instanceof Uint8Array) || typeof entry.seq !== "string") return null;
   if (Date.now() - (entry.savedAt ?? 0) > TTL_MS) return null;
   if (entry.data.length > MAX_CACHE_BYTES) return null;
   return entry;

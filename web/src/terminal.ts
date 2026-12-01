@@ -171,6 +171,9 @@ export interface TerminalCallbacks {
   transformStickyModifiers: (data: string) => string;
   onKeyDown?: (ev: KeyboardEvent) => boolean;
   onRendered?: () => void;
+  /** Output overlapped our resume offset (or was replayed twice): ask the server
+   *  for an authoritative screen instead of appending contradictory bytes. */
+  onResyncNeeded?: () => void;
   onLayoutChanged?: () => void;
 }
 
@@ -194,6 +197,15 @@ export class OtermView {
   private readonly coarsePointer = window.matchMedia("(pointer: coarse)").matches;
   private writeQueue: Array<{ data: Uint8Array; endSeq: bigint; totalBytes: number; isLast: boolean }> = [];
   private adoptingGrid = false;
+  private inFlightWrites = 0;
+  /// Highest byte offset already applied to the buffer. A chunk that ends at or
+  /// before it is a duplicate (dropped); one that *overlaps* it means our resume
+  /// offset disagreed with the server, so the screen is resynced instead.
+  private appliedSeq = 0n;
+  /// A full-screen replacement waiting for the parser to drain. Applying it while
+  /// earlier bytes are still queued would let those bytes land *after* the reset
+  /// and append a duplicate copy of the old screen.
+  private pendingReset: { data: Uint8Array; endSeq: bigint } | null = null;
   /// The font size the user chose; adopting a pane grid may shrink below it but
   /// never grows past it (see fitGridToViewport).
   private readonly preferredFontSize: number;
@@ -410,36 +422,38 @@ export class OtermView {
   }
 
   /**
-   * Reproduces the current screen (ANSI) so a device can paint it from its own
-   * cache instead of waiting for a server `capture-pane` snapshot.
-   * Capped: the cache is a head start, not a transcript.
+   * Paints a cached **server snapshot** (the exact bytes the server sends for a
+   * full reset) and restores the reading position. Because it is server-authored
+   * and stored with its own `end_seq`, resuming with a delta from that offset is
+   * exact by construction.
    */
-  public serialize(scrollbackLines?: number): string {
+  public restoreSnapshot(data: Uint8Array, scrollBack = 0): void {
+    if (!data || data.length === 0) return;
     try {
-      return this.serializeAddon.serialize({
-        scrollback: scrollbackLines ?? (this.coarsePointer ? 400 : 1500),
-      });
-    } catch {
-      return "";
-    }
-  }
-
-  /**
-   * Paints a cached serialization and restores the reading position (lines
-   * scrolled up from the bottom). Modes (mouse/paste) are left untouched.
-   */
-  public restore(serialized: string, scrollBack = 0): void {
-    if (!serialized) return;
-    try {
-      this.term.clear();
-      this.term.write(serialized, () => {
+      this.term.reset();
+      this.term.write(data, () => {
         if (scrollBack <= 0) return;
         const buf = this.term.buffer.active;
         this.term.scrollToLine(Math.max(0, buf.baseY - scrollBack));
       });
     } catch {
-      // A corrupt cache must never break the session: the server snapshot wins.
+      // A corrupt cache must never break the session: the next snapshot wins.
     }
+  }
+
+  /**
+   * True when nothing is queued or being parsed. Serializing only in this state
+   * guarantees the snapshot describes exactly the bytes already acknowledged —
+   * otherwise a cached screen can contain more than its recorded offset and the
+   * delta replayed after it duplicates those lines.
+   */
+  public get isIdle(): boolean {
+    return this.writeQueue.length === 0 && this.inFlightWrites === 0;
+  }
+
+  /** Byte offset of the newest output applied to the buffer. */
+  public get lastAppliedSeq(): bigint {
+    return this.appliedSeq;
   }
 
   /** Lines currently scrolled up from the bottom (0 = live view). */
@@ -450,6 +464,26 @@ export class OtermView {
 
   public writeChunk(data: Uint8Array, endSeq: bigint, fullReset = false): void {
     const SLICE_SIZE = 16 * 1024;
+    if (fullReset && !this.isIdle) {
+      // Order matters: a replacement may only be applied on a quiet parser.
+      this.pendingReset = { data, endSeq };
+      window.requestAnimationFrame(() => this.applyPendingReset());
+      return;
+    }
+    if (fullReset) this.pendingReset = null;
+    const startSeq = endSeq - BigInt(data.length);
+    if (!fullReset) {
+      if (endSeq <= this.appliedSeq) {
+        // Exactly what we already have: never draw it twice.
+        return;
+      }
+      if (startSeq < this.appliedSeq) {
+        // Partial overlap: we cannot splice bytes we already drew, and appending
+        // would duplicate the overlapping tail. Converge from a snapshot instead.
+        this.callbacks.onResyncNeeded?.();
+        return;
+      }
+    }
     if (fullReset) {
       // Preserve bracketed paste mode across fullReset so multi-line paste never breaks
       const hadBracketedPaste = this.term.modes.bracketedPasteMode;
@@ -461,10 +495,13 @@ export class OtermView {
       }
     }
 
+    this.appliedSeq = endSeq;
     // Fast path for interactive typing / small chunks: zero-delay direct write
     if (this.writeQueue.length === 0 && data.length <= SLICE_SIZE) {
       const len = data.length;
+      this.inFlightWrites += 1;
       this.term.write(data, () => {
+        this.inFlightWrites -= 1;
         this.callbacks.onAck(endSeq, len);
         this.emitScrollState();
         this.callbacks.onRendered?.();
@@ -488,6 +525,18 @@ export class OtermView {
     this.schedulePump();
   }
 
+  private applyPendingReset(): void {
+    const pending = this.pendingReset;
+    if (!pending) return;
+    if (!this.isIdle) {
+      window.requestAnimationFrame(() => this.applyPendingReset());
+      return;
+    }
+    this.pendingReset = null;
+    if (this.pendingReset) return;
+    this.writeChunk(pending.data, pending.endSeq, true);
+  }
+
   private schedulePump(): void {
     if (this.pumpScheduled) return;
     this.pumpScheduled = true;
@@ -504,13 +553,18 @@ export class OtermView {
       const item = this.writeQueue.shift()!;
       if (item.isLast) {
         const { endSeq, totalBytes } = item;
+        this.inFlightWrites += 1;
         this.term.write(item.data, () => {
+          this.inFlightWrites -= 1;
           this.callbacks.onAck(endSeq, totalBytes);
           this.emitScrollState();
           this.callbacks.onRendered?.();
         });
       } else {
-        this.term.write(item.data);
+        this.inFlightWrites += 1;
+        this.term.write(item.data, () => {
+          this.inFlightWrites -= 1;
+        });
       }
       if (performance.now() - start >= FRAME_BUDGET_MS) {
         break;

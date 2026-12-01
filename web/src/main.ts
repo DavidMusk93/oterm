@@ -128,7 +128,17 @@ class OtermApp {
   /// Session id whose pane we are actually attached to; input before this is
   /// buffered instead of being written into the void.
   private attachedSessionId: string | null = null;
-  private sessionCache = new Map<string, { data: string; seq: bigint; scrollBack: number }>();
+  /// The client buffer is only authoritative between a full snapshot and the next
+  /// grid change: xterm's own reflow on resize is NOT tmux's reflow, so anything
+  /// captured after a column change but before the resync would persist corrupt
+  /// layout (duplicated wrapped lines).
+  private bufferTrusted = false;
+  private lastGridCols = 0;
+  private resyncTimer: number | null = null;
+  private sessionCache = new Map<
+    string,
+    { data: Uint8Array; seq: bigint; scrollBack: number; cols: number; rows: number }
+  >();
   private cacheSaveTimer: number | null = null;
   private renames = new Map<string, PendingRename>();
   private toastTimer: number | null = null;
@@ -189,6 +199,14 @@ class OtermApp {
       onResize: (cols, rows) => {
         this.sizeBadge.textContent = `${cols}×${rows}`;
         if (!this.activeSessionId) return;
+        // A local fit NEVER changes the session grid: tmux's reflow on a width
+        // change is lossy (it drops or duplicates wrapped lines), so the grid is
+        // the session's and only an explicit user action may change it. Just keep
+        // the font adapted to the adopted grid.
+        if (this.view.gridSize().cols !== cols) {
+          this.view.fitGridToViewport(this.view.gridSize().cols, this.view.gridSize().rows);
+          return;
+        }
         const size = `${cols}x${rows}`;
         // fitNow() already de-duplicates; this guards reconnects/attach paths too.
         if (size === this.lastSentSize) return;
@@ -220,6 +238,7 @@ class OtermApp {
         this.localEcho?.onTerminalRendered();
         this.autocomplete?.onTerminalRendered();
       },
+      onResyncNeeded: () => this.scheduleGridResync(),
       onLayoutChanged: () => {
         this.localEcho?.invalidateMetrics();
         this.autocomplete?.invalidateMetrics();
@@ -304,8 +323,6 @@ class OtermApp {
         // WebGL contexts can be dropped while backgrounded: re-acquire and
         // repaint instead of leaving a blank or DOM-rendered grid behind.
         this.view?.handleVisibility(true);
-        // The device the user just came back to becomes the geometry owner.
-        this.claimPaneOwnership();
       } else {
         // Never leave the last keystroke sitting in the batch buffer, and take a
         // cache snapshot while the page is still allowed to do work.
@@ -393,6 +410,11 @@ class OtermApp {
       this.createSession();
     });
 
+    // The size badge is the explicit "fit this session to my screen" action.
+    this.sizeBadge.title = "Session grid (click to fit this session to this screen)";
+    this.sizeBadge.style.cursor = "pointer";
+    this.sizeBadge.addEventListener("click", () => this.fitSessionToScreen());
+
     // Mobile session switcher (bottom sheet)
     this.sessionPill.addEventListener("click", () => this.openSessionSheet());
     document.getElementById("sheet-close")!.addEventListener("click", () => this.closeSessionSheet());
@@ -423,7 +445,6 @@ class OtermApp {
         if (this.sheetOpen) return;
         const target = ev.target as HTMLElement | null;
         if (target?.closest(".sticky-pill")) return;
-        this.claimPaneOwnership();
         this.view.focus();
       },
       { passive: true }
@@ -868,11 +889,16 @@ class OtermApp {
     // One xterm view is shared by all sessions: either paint this device's cached
     // screen and ask only for the missing bytes, or fall back to a full snapshot.
     const cached = this.sessionCache.get(id);
-    if (cached) {
-      this.view.restore(cached.data, cached.scrollBack ?? 0);
+    const grid = this.view.gridSize();
+    if (cached && cached.cols === grid.cols && cached.rows === grid.rows) {
+      // Server snapshot bytes + their own offset: painting them and resuming with a
+      // delta is exact, no reflow or duplication involved.
+      this.view.restoreSnapshot(cached.data, cached.scrollBack ?? 0);
       this.lastSeqBySession.set(id, cached.seq);
       this.attachActiveSession(false);
     } else {
+      // No usable cache for this grid: the pane's screen is the only truth, and
+      // replaying a serialization captured at another width would re-wrap it.
       this.attachActiveSession(true);
     }
     this.view.focus();
@@ -1034,6 +1060,12 @@ class OtermApp {
     const rows = info.rows ?? cur.rows;
     if (cols === cur.cols && rows === cur.rows) return;
     const colsChanged = cols !== cur.cols;
+    if (colsChanged) this.bufferTrusted = false;
+    this.lastGridCols = cols;
+    // The grid is about to change: predicted glyphs were positioned for the old
+    // layout, they can only show up as duplicates now.
+    this.localEcho?.clear();
+    this.autocomplete?.clear();
     this.followingPane = true;
     this.view.setFollowingPane(true);
     this.view.fitGridToViewport(cols, rows);
@@ -1049,12 +1081,23 @@ class OtermApp {
     this.sizeBadge.textContent = `${this.view.term.cols}×${this.view.term.rows}`;
   }
 
-  /** The device that the user is looking at / typing on owns the pane geometry. */
-  private claimPaneOwnership(): void {
-    if (!this.followingPane) return;
-    this.followingPane = false;
+  /**
+   * Explicit "fit this session to my screen". This is the ONLY path that changes
+   * the session grid: automatic fits never do, because tmux's resize reflow is
+   * lossy (wrapped lines get dropped or duplicated) and would corrupt the screen
+   * for every other viewer too.
+   */
+  private fitSessionToScreen(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.activeSessionId) return;
+    const prev = this.view.gridSize();
     this.view.setFollowingPane(false);
-    this.view.scheduleFit();
+    const { cols, rows } = this.view.fitNow();
+    if (cols !== prev.cols || rows !== prev.rows) {
+      this.ws.send(encodeResize(cols, rows));
+      this.view.setFollowingPane(true);
+    } else {
+      this.view.setFollowingPane(true);
+    }
   }
 
   /**
@@ -1414,6 +1457,16 @@ class OtermApp {
           this.view.writeChunk(frame.data, frame.endSeq, false);
           break;
         case "snapshot":
+          // A snapshot replaces the screen: any optimistic ink painted over the old
+          // one would survive as a duplicate glyph on top of the fresh content.
+          if (frame.fullReset) {
+            this.localEcho?.clear();
+            this.autocomplete?.clear();
+            // A full snapshot replaces the locally reflowed buffer: the replica is
+            // authoritative again (and only then is it safe to cache).
+            this.bufferTrusted = true;
+            this.rememberSnapshot(frame.data, frame.endSeq);
+          }
           this.view.writeChunk(frame.data, frame.endSeq, frame.fullReset);
           break;
         case "pong": {
@@ -1510,28 +1563,59 @@ class OtermApp {
     const key = this.cacheKey(id);
     const entry = await loadSessionCache(key);
     if (!entry || entry.id !== key) return;
-    this.view.restore(entry.data, entry.scrollBack ?? 0);
+    // A serialization is only a faithful picture of the screen at the grid it was
+    // captured at. Replaying it into a different grid re-wraps every line (the
+    // "one line becomes several lines" symptom), so the cache is skipped and the
+    // server snapshot paints instead.
+    const grid = this.view.gridSize();
+    if (entry.cols !== grid.cols || entry.rows !== grid.rows) return;
+    this.view.restoreSnapshot(entry.data, entry.scrollBack ?? 0);
     const seq = BigInt(entry.seq);
     this.lastSeqBySession.set(id, seq);
-    this.sessionCache.set(id, { data: entry.data, seq, scrollBack: entry.scrollBack ?? 0 });
+    // Remember whether this entry may be resumed with a delta (see `consistent`).
+    this.sessionCache.set(id, {
+      data: entry.data,
+      seq,
+      scrollBack: entry.scrollBack ?? 0,
+      cols: entry.cols,
+      rows: entry.rows,
+    });
   }
 
-  /** Serializes the given session's screen into the in-memory cache. */
-  private captureSessionCache(id: string | null): void {
-    if (!id) return;
-    const data = this.view?.serialize() ?? "";
-    if (!data || data.length > MAX_CACHE_BYTES) return;
+  /**
+   * Stores the server's own snapshot bytes for this session.
+   *
+   * Only server-authored state is cacheable: it is exactly what the pane showed at
+   * `endSeq`, so replaying it and resuming with a delta is exact. A locally
+   * serialized screen (the previous design) could disagree with the pane — reflow,
+   * prediction, mid-write capture — and replaying it duplicated or re-wrapped
+   * lines, which is the bug this replaces.
+   */
+  private rememberSnapshot(data: Uint8Array, endSeq: bigint): void {
+    const id = this.activeSessionId;
+    if (!id || !data || data.length === 0 || data.length > MAX_CACHE_BYTES) return;
+    // Copy: the frame buffer is backed by the socket's ArrayBuffer.
+    const copy = new Uint8Array(data.length);
+    copy.set(data);
     this.sessionCache.delete(id);
     this.sessionCache.set(id, {
-      data,
-      seq: this.lastSeqBySession.get(id) ?? 0n,
+      data: copy,
+      seq: endSeq,
       scrollBack: this.view?.scrollBackLines() ?? 0,
+      cols: this.view?.term.cols ?? 0,
+      rows: this.view?.term.rows ?? 0,
     });
     while (this.sessionCache.size > CACHE_MEMORY_ENTRIES) {
       const oldest = this.sessionCache.keys().next().value;
       if (oldest === undefined) break;
       this.sessionCache.delete(oldest);
     }
+    this.persistSessionCache(id);
+  }
+
+  /** Kept for call sites that want to flush the pending cache write. */
+  private captureSessionCache(_id: string | null): void {
+    // Nothing to do: snapshots are cached as they arrive (see rememberSnapshot).
   }
 
   private scheduleCacheSave(): void {
@@ -1550,6 +1634,16 @@ class OtermApp {
     }
     const id = this.activeSessionId;
     if (!id || !this.authenticated) return;
+    // Serialize only when the parser is caught up: a snapshot taken mid-write can
+    // contain bytes newer than the offset we store with it, and replaying the
+    // delta after it would duplicate exactly those lines.
+    if (!this.view.isIdle) {
+      this.cacheSaveTimer = window.setTimeout(() => {
+        this.cacheSaveTimer = null;
+        this.flushSessionCache();
+      }, 120);
+      return;
+    }
     this.captureSessionCache(id);
     this.persistSessionCache(id);
   }
@@ -1571,11 +1665,25 @@ class OtermApp {
       id: this.cacheKey(id),
       seq: entry.seq.toString(),
       data: entry.data,
-      cols: this.view?.term.cols ?? 0,
-      rows: this.view?.term.rows ?? 0,
-      scrollBack: this.view?.scrollBackLines() ?? 0,
+      cols: entry.cols,
+      rows: entry.rows,
+      scrollBack: entry.scrollBack,
       savedAt: Date.now(),
     });
+  }
+
+  /**
+   * After our own grid change, re-request the screen from the server.
+   * Debounced so a burst (iOS keyboard animation, rotation) costs one snapshot.
+   */
+  private scheduleGridResync(): void {
+    if (this.resyncTimer !== null) return;
+    this.resyncTimer = window.setTimeout(() => {
+      this.resyncTimer = null;
+      if (!this.authenticated || this.attachedSessionId !== this.activeSessionId) return;
+      const g = this.view.gridSize();
+      this.attachGrid(g.cols, g.rows, 0n);
+    }, 140);
   }
 
   /** Sends ATTACH with an explicit grid (used for adopting, not claiming). */
@@ -1594,8 +1702,6 @@ class OtermApp {
     // No client-side epoch heuristic is needed (and a stale `sessions[].end_seq`
     // made that heuristic false-positive on busy sessions).
     this.attachedSessionId = null;
-    this.followingPane = false;
-    this.view.setFollowingPane(false);
     const { cols, rows } = this.view.fitNow();
     const lastSeq = forceFullSnapshot
       ? 0n
@@ -1605,8 +1711,6 @@ class OtermApp {
 
   private sendInput(data: string): void {
     if (!this.authenticated) return;
-    // Typing is the strongest "this device is in use" signal: take the geometry.
-    this.claimPaneOwnership();
     // Optimistic paint first: the glyph must appear now, not after the WAN RTT.
     this.localEcho?.onUserInput(data);
     this.autocomplete?.onUserInput();
