@@ -1,0 +1,25 @@
+[Unit]
+Description=oterm persistent tmux server (socket: %i) — owns all oterm sessions
+Documentation=https://github.com/DavidMusk93/oterm
+# Isolation contract: this unit owns the tmux server's cgroup, so
+# `systemctl restart oterm` (upgrade) cannot signal the server or its sessions.
+# oterm never runs `kill-server`; it only attaches/detaches and creates sessions.
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=HOME=/root
+Environment=TERM=xterm-256color
+Environment=LANG=en_US.UTF-8
+# `start-server` is a no-op when a server is already running; the config file is
+# read on the first start of a *new* server only, which is what makes the config
+# immutable for the lifetime of the sessions it governs.
+ExecStart=/usr/bin/tmux -L %i -f /etc/oterm/tmux.conf start-server
+# Never take the sessions down when this unit is stopped/restarted: only the
+# (possibly absent) exec process is signalled.
+KillMode=process
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

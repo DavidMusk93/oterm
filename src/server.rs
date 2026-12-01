@@ -96,6 +96,7 @@ pub async fn run_server(args: ServeArgs) -> anyhow::Result<()> {
         args.ring_buffer_bytes,
         args.max_sessions,
         tmux_socket,
+        Some(args.tmux_config.clone()),
     ));
     let completer = Arc::new(CompletionEngine::new());
 

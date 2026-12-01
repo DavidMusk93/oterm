@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -120,6 +120,7 @@ impl TerminalSession {
 
     pub fn spawn_tmux_new(
         socket: &str,
+        conf: Option<&Path>,
         name: String,
         shell: &str,
         cwd: &PathBuf,
@@ -137,7 +138,7 @@ impl TerminalSession {
             format!("exec {}", shell_escape(shell))
         };
 
-        ensure_tmux_server_defaults(socket);
+        ensure_tmux_server(socket, conf);
 
         let status = tmux_command()
             .args([
@@ -569,6 +570,8 @@ pub struct SessionManager {
     ring_capacity: usize,
     max_sessions: usize,
     tmux_socket: Option<String>,
+    /// Project-level tmux config applied when oterm has to start the server.
+    tmux_conf: Option<PathBuf>,
     counter: AtomicUsize,
 }
 
@@ -579,6 +582,7 @@ impl SessionManager {
         ring_capacity: usize,
         max_sessions: usize,
         tmux_socket: Option<String>,
+        tmux_conf: Option<PathBuf>,
     ) -> Self {
         let active_tmux = tmux_socket.filter(|_| is_tmux_available());
         if let Some(ref sock) = active_tmux {
@@ -595,6 +599,7 @@ impl SessionManager {
             ring_capacity,
             max_sessions,
             tmux_socket: active_tmux,
+            tmux_conf,
             counter: AtomicUsize::new(1),
         };
         mgr.recover_tmux_sessions();
@@ -710,6 +715,7 @@ impl SessionManager {
         let session = if let Some(ref sock) = self.tmux_socket {
             match TerminalSession::spawn_tmux_new(
                 sock,
+                self.tmux_conf.as_deref(),
                 session_name.clone(),
                 &self.shell,
                 &self.cwd,
@@ -829,65 +835,70 @@ pub fn normalize_session_name(raw: &str) -> Option<String> {
     }
 }
 
-fn ensure_tmux_server_defaults(socket: &str) {
-    let _ = tmux_command()
-        .args(["-L", socket, "start-server"])
-        .status();
-    let _ = tmux_command()
-        .args(["-L", socket, "set-option", "-g", "history-limit", "100000"])
-        .status();
-    // pi (and other kitty-keyboard-aware TUIs) need tmux to forward modified
-    // keys as CSI-u instead of collapsing them; without it pi warns "Modified
-    // Enter keys may not work" and Enter variants/chords are lost.
-    let _ = tmux_command()
-        .args(["-L", socket, "set-option", "-sg", "extended-keys", "on"])
-        .status();
-    let _ = tmux_command()
-        .args(["-L", socket, "set-option", "-sg", "extended-keys-format", "csi-u"])
-        .status();
-    let _ = tmux_command()
-        .args([
-            "-L",
-            socket,
-            "set-option",
-            "-sg",
-            "terminal-overrides",
-            ",xterm*:smcup@:rmcup@:indn@:dl@:dl1@",
-        ])
-        .status();
+/// Ensures the tmux server for `socket` exists, applying the **project-level**
+/// config file only when this call actually starts a new server.
+///
+/// ```text
+///  first session after boot          later sessions / oterm upgrades
+///  ---------------------------------  --------------------------------------
+///  tmux -L <sock> -f <conf> start-server   tmux -L <sock> start-server  (no-op)
+///        |                                   |
+///        +--> config comes from the file      +--> never re-applies options
+///             (single source of truth)             (a live server is owned by
+///                                                   the ops unit, not by oterm)
+/// ```
+///
+/// Isolation contract: oterm never mutates server options and never runs
+/// `kill-server`, so restarting/upgrading oterm cannot change or destroy the
+/// sessions it did not create. Server options live in `/etc/oterm/tmux.conf`
+/// (repo: `deploy/oterm.tmux.conf`) and are applied by the `oterm-tmux@` unit or
+/// by this bootstrap on a cold start.
+fn ensure_tmux_server(socket: &str, conf: Option<&Path>) {
+    let mut cmd = tmux_command();
+    cmd.args(["-L", socket]);
+    let conf = conf.filter(|p| p.is_file());
+    if let Some(conf) = conf {
+        cmd.arg("-f").arg(conf);
+    }
+    // Probe without touching anything: `list-sessions` fails with
+    // "no server running on <socket>" when the server is down, and with
+    // "no sessions" when it is up but empty.
+    let running = tmux_command()
+        .args(["-L", socket, "list-sessions"])
+        .output()
+        .map(|o| {
+            !String::from_utf8_lossy(&o.stderr)
+                .to_ascii_lowercase()
+                .contains("no server running")
+        })
+        .unwrap_or(false);
+    let status = cmd.arg("start-server").status();
+    match status {
+        Ok(st) if st.success() => {
+            if !running {
+                info!(
+                    "started tmux server socket={socket} conf={}",
+                    conf.map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<built-in defaults>".to_string())
+                );
+            }
+        }
+        Ok(st) => warn!("tmux start-server (socket={socket}) exited with {st}"),
+        Err(e) => warn!("failed to start tmux server (socket={socket}): {e}"),
+    }
 }
 
-fn configure_tmux_session(
-    socket: &str,
-    tmux_name: &str,
-    id: &str,
-    name: &str,
-    created_at_ms: u64,
-) {
-    let server_opts: &[(&str, &str)] = &[
-        ("default-terminal", "xterm-256color"),
-        ("terminal-overrides", ",xterm*:smcup@:rmcup@:indn@:dl@:dl1@"),
-        ("escape-time", "0"),
-        ("focus-events", "on"),
-        ("extended-keys", "on"),
-        ("extended-keys-format", "csi-u"),
-        ("set-clipboard", "on"),
-    ];
-    for (k, v) in server_opts {
-        let _ = tmux_command()
-            .args(["-L", socket, "set-option", "-sg", k, v])
-            .status();
-    }
-    let _ = tmux_command()
-        .args(["-L", socket, "set-option", "-g", "history-limit", "100000"])
-        .status();
-
+/// Writes only the per-session metadata oterm needs to recover its own sessions
+/// (`@oterm_id` / `@oterm_name` / `@oterm_created_ms`).
+///
+/// Every other setting (status bar, history limit, mouse/scroll behaviour,
+/// terminal-overrides, extended keys) is project-level config in
+/// `deploy/oterm.tmux.conf`. Keeping them out of oterm means an upgrade cannot
+/// silently change or reset the configuration of sessions that are already
+/// running.
+fn configure_tmux_session(socket: &str, tmux_name: &str, id: &str, name: &str, created_at_ms: u64) {
     let created_str = created_at_ms.to_string();
     let session_opts: &[(&str, &str)] = &[
-        ("status", "off"),
-        ("history-limit", "100000"),
-        ("mouse", "off"),
-        ("aggressive-resize", "on"),
         ("@oterm_id", id),
         ("@oterm_name", name),
         ("@oterm_created_ms", &created_str),
@@ -904,6 +915,10 @@ fn capture_tmux_pane_history(socket: &str, tmux_name: &str) -> Option<Bytes> {
 }
 
 fn capture_tmux_pane_snapshot(socket: &str, tmux_name: &str, max_history: usize) -> Option<Bytes> {
+    // One round-trip also carries the terminal-mode flags the snapshot cannot
+    // express: a collapsed snapshot is *content only*, so without this preamble
+    // the browser client would silently lose mouse tracking, bracketed paste and
+    // application cursor keys on every attach/reconnect.
     let meta = tmux_command()
         .args([
             "-L",
@@ -912,26 +927,30 @@ fn capture_tmux_pane_snapshot(socket: &str, tmux_name: &str, max_history: usize)
             "-p",
             "-t",
             tmux_name,
-            "#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}",
+            "#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{alternate_on}\t#{mouse_standard_flag}\t#{mouse_button_flag}\t#{mouse_all_flag}\t#{mouse_utf8_flag}\t#{mouse_sgr_flag}\t#{bracketed_paste_flag}\t#{keypad_cursor_flag}\t#{keypad_flag}\t#{cursor_flag}",
         ])
         .output()
         .ok()?;
-    let (pane_h, cursor_x, cursor_y, alt_on) = if meta.status.success() {
-        let s = String::from_utf8_lossy(&meta.stdout);
-        let p: Vec<&str> = s.trim_end_matches('\n').split('\t').collect();
-        if p.len() >= 4 {
-            (
-                p[0].trim().parse::<usize>().unwrap_or(24).max(1),
-                p[1].trim().parse::<usize>().unwrap_or(0),
-                p[2].trim().parse::<usize>().unwrap_or(0),
-                p[3].trim() == "1",
-            )
-        } else {
-            (24, 0, 0, false)
-        }
+    let flags: Vec<String> = if meta.status.success() {
+        String::from_utf8_lossy(&meta.stdout)
+            .trim_end_matches('\n')
+            .split('\t')
+            .map(|f| f.trim().to_string())
+            .collect()
     } else {
-        (24, 0, 0, false)
+        Vec::new()
     };
+    let flag = |i: usize| flags.get(i).map(|v| v == "1").unwrap_or(false);
+    let (pane_h, cursor_x, cursor_y, alt_on) = (
+        flags
+            .first()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(24)
+            .max(1),
+        flags.get(1).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0),
+        flags.get(2).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0),
+        flag(3),
+    );
 
     let start_arg = if alt_on {
         "0".to_string()
@@ -987,11 +1006,85 @@ fn capture_tmux_pane_snapshot(socket: &str, tmux_name: &str, max_history: usize)
         rendered.push_str(&format!("\x1b[{up}A"));
     }
     rendered.push_str(&format!("\x1b[{}G", cursor_x + 1));
-    // Re-enable bracketed paste mode after client fullReset so multi-line pastes
-    // are always delivered atomically via \x1b[200~...\x1b[201~ through tmux.
-    rendered.push_str("\x1b[?2004h");
+    rendered.push_str(&terminal_mode_preamble(socket, tmux_name, &flag));
 
     Some(Bytes::from(rendered))
+}
+
+/// Replays the terminal modes that a collapsed snapshot cannot carry.
+///
+/// `tmux capture-pane` returns *content*, not control state. Without this the
+/// client's `term.reset()` (fullReset path) leaves xterm in "no mouse tracking",
+/// so wheel/touch never produce mouse reports, tmux never enters copy-mode and
+/// the pane history is unreachable — the "cannot scroll on a phone" bug.
+///
+/// When the session has `mouse on` (project config), tmux itself enables
+/// 1000/1002/1006 on every client, so we mirror exactly that; otherwise we
+/// forward whatever the pane application asked for.
+fn terminal_mode_preamble(
+    socket: &str,
+    tmux_name: &str,
+    flag: &dyn Fn(usize) -> bool,
+) -> String {
+    let mut modes = String::with_capacity(48);
+    if tmux_option_is(socket, tmux_name, "mouse", "on") {
+        modes.push_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+    } else {
+        if flag(4) {
+            modes.push_str("\x1b[?1000h");
+        }
+        if flag(5) {
+            modes.push_str("\x1b[?1002h");
+        }
+        if flag(6) {
+            modes.push_str("\x1b[?1003h");
+        }
+        if flag(7) {
+            modes.push_str("\x1b[?1005h");
+        }
+        if flag(8) {
+            modes.push_str("\x1b[?1006h");
+        }
+    }
+    // Bracketed paste keeps multi-line pastes atomic (\x1b[200~...\x1b[201~).
+    if flag(9) {
+        modes.push_str("\x1b[?2004h");
+    }
+    // Application cursor keys / application keypad, as requested by the pane.
+    if flag(10) {
+        modes.push_str("\x1b[?1h");
+    }
+    if flag(11) {
+        modes.push_str("\x1b=");
+    }
+    // cursor_flag == 1 means "cursor visible"; tmux resets it to hidden for
+    // full-screen apps, which must survive the snapshot too.
+    if !flag(12) {
+        modes.push_str("\x1b[?25l");
+    }
+    modes
+}
+
+/// Reads a session option with a global fallback (`show-options -t` is empty when
+/// the session inherits it). Returns false on any error / older tmux.
+fn tmux_option_is(socket: &str, tmux_name: &str, option: &str, expected: &str) -> bool {
+    for scope in ["-t", "-g"] {
+        let mut args = vec!["-L", socket, "show-options", scope];
+        if scope == "-t" {
+            args.push(tmux_name);
+        }
+        args.extend_from_slice(&["-v", option]);
+        if let Ok(out) = tmux_command().args(&args).output() {
+            if out.status.success() {
+                let v = String::from_utf8_lossy(&out.stdout);
+                let v = v.trim();
+                if !v.is_empty() {
+                    return v == expected;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn inspect_tmux_context(socket: &str, tmux_name: &str) -> Option<SessionContext> {

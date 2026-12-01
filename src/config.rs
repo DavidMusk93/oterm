@@ -46,6 +46,12 @@ pub struct ServeArgs {
     #[arg(long, env = "OTERM_TMUX_SOCKET", default_value = "oterm")]
     pub tmux_socket: String,
 
+    /// Project-level tmux config, applied only when oterm has to cold-start the
+    /// tmux server. A live server is owned by the ops unit (`oterm-tmux@`), so
+    /// upgrades never re-apply or mutate its options.
+    #[arg(long, env = "OTERM_TMUX_CONF", default_value = "/etc/oterm/tmux.conf")]
+    pub tmux_config: PathBuf,
+
     /// Disable tmux persistence backend even if tmux is installed
     #[arg(long, env = "OTERM_NO_TMUX", default_value_t = false)]
     pub no_tmux: bool,

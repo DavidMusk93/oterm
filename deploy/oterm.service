@@ -2,6 +2,11 @@
 Description=oterm: Online Terminal (Rust PTY Web Server)
 After=network-online.target
 Wants=network-online.target
+# The tmux server that holds the sessions is a *separate* unit,
+# `oterm-tmux@<tmux-socket>.service` (sg_d: oterm-tmux@oterm, d2:
+# oterm-tmux@oterm-cn). It is deliberately NOT a dependency: stopping or
+# upgrading oterm must never stop the sessions. oterm still cold-starts the
+# server (with /etc/oterm/tmux.conf) if the unit has not run yet.
 
 [Service]
 Environment=HOME=/root
@@ -13,6 +18,10 @@ User=root
 WorkingDirectory=/root
 Environment=RUST_LOG=oterm=info
 ExecStart=/usr/local/bin/oterm serve --bind 127.0.0.1:8782 --base-path /oterm --secret-path /etc/oterm/totp.secret --auth-ttl 1800 --ring-buffer-bytes 104857600
+# Only the oterm process itself is signalled on stop/restart. Combined with the
+# tmux server living in its own cgroup, `systemctl restart oterm` (i.e. every
+# upgrade) provably leaves running sessions untouched. Do NOT switch this to
+# control-group/mixed: that is how sessions used to be destroyed on upgrade.
 KillMode=process
 Restart=always
 RestartSec=2

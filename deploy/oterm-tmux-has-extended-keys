@@ -1,0 +1,13 @@
+#!/bin/sh
+# Exit 0 when the installed tmux supports extended-keys (CSI-u), i.e. >= 3.2.
+# Used by oterm.tmux.conf so old servers do not log "invalid option" per session.
+set -e
+ver=$(tmux -V 2>/dev/null | awk '{print $2}')
+[ -n "$ver" ] || exit 1
+major=${ver%%.*}
+rest=${ver#*.}
+minor=$(printf '%s' "$rest" | sed 's/[^0-9].*//')
+[ -n "$minor" ] || minor=0
+[ "$major" -gt 3 ] && exit 0
+[ "$major" -eq 3 ] && [ "$minor" -ge 2 ] && exit 0
+exit 1
