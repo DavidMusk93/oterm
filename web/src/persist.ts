@@ -35,6 +35,8 @@ export interface SessionCacheEntry {
   data: string;
   cols: number;
   rows: number;
+  /** Lines scrolled up from the bottom, so the reading position survives too. */
+  scrollBack?: number;
   savedAt: number;
 }
 

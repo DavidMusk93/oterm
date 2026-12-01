@@ -416,15 +416,28 @@ export class OtermView {
     }
   }
 
-  /** Paints a cached serialization. Modes (mouse/paste) are kept as they are. */
-  public restore(serialized: string): void {
+  /**
+   * Paints a cached serialization and restores the reading position (lines
+   * scrolled up from the bottom). Modes (mouse/paste) are left untouched.
+   */
+  public restore(serialized: string, scrollBack = 0): void {
     if (!serialized) return;
     try {
       this.term.clear();
-      this.term.write(serialized);
+      this.term.write(serialized, () => {
+        if (scrollBack <= 0) return;
+        const buf = this.term.buffer.active;
+        this.term.scrollToLine(Math.max(0, buf.baseY - scrollBack));
+      });
     } catch {
       // A corrupt cache must never break the session: the server snapshot wins.
     }
+  }
+
+  /** Lines currently scrolled up from the bottom (0 = live view). */
+  public scrollBackLines(): number {
+    const buf = this.term.buffer.active;
+    return Math.max(0, buf.baseY - buf.viewportY);
   }
 
   public writeChunk(data: Uint8Array, endSeq: bigint, fullReset = false): void {

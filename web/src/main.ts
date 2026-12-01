@@ -123,7 +123,7 @@ class OtermApp {
 
   /// Device-local screen cache: id -> serialized screen + the byte offset it
   /// corresponds to. Purely a head start; a server snapshot always wins.
-  private sessionCache = new Map<string, { data: string; seq: bigint }>();
+  private sessionCache = new Map<string, { data: string; seq: bigint; scrollBack: number }>();
   private cacheSaveTimer: number | null = null;
   private renames = new Map<string, PendingRename>();
   private toastTimer: number | null = null;
@@ -205,6 +205,9 @@ class OtermApp {
         if (!state.atBottom) {
           this.stickyLinesText.textContent = `↑ ${state.linesAbove} lines above`;
         }
+        // Scrolling changes what the cache should restore (reading position), and
+        // it produces no ACKs, so it needs its own (debounced) save trigger.
+        this.scheduleCacheSave();
       },
       transformStickyModifiers: (data) => this.mobile.transformInput(data),
       onKeyDown: (ev) => (this.autocomplete ? this.autocomplete.handleKeyDown(ev) : true),
@@ -855,7 +858,7 @@ class OtermApp {
     // screen and ask only for the missing bytes, or fall back to a full snapshot.
     const cached = this.sessionCache.get(id);
     if (cached) {
-      this.view.restore(cached.data);
+      this.view.restore(cached.data, cached.scrollBack ?? 0);
       this.lastSeqBySession.set(id, cached.seq);
       this.attachActiveSession(false);
     } else {
@@ -1449,10 +1452,10 @@ class OtermApp {
     const key = this.cacheKey(id);
     const entry = await loadSessionCache(key);
     if (!entry || entry.id !== key) return;
-    this.view.restore(entry.data);
+    this.view.restore(entry.data, entry.scrollBack ?? 0);
     const seq = BigInt(entry.seq);
     this.lastSeqBySession.set(id, seq);
-    this.sessionCache.set(id, { data: entry.data, seq });
+    this.sessionCache.set(id, { data: entry.data, seq, scrollBack: entry.scrollBack ?? 0 });
   }
 
   /** Serializes the given session's screen into the in-memory cache. */
@@ -1461,7 +1464,11 @@ class OtermApp {
     const data = this.view?.serialize() ?? "";
     if (!data || data.length > MAX_CACHE_BYTES) return;
     this.sessionCache.delete(id);
-    this.sessionCache.set(id, { data, seq: this.lastSeqBySession.get(id) ?? 0n });
+    this.sessionCache.set(id, {
+      data,
+      seq: this.lastSeqBySession.get(id) ?? 0n,
+      scrollBack: this.view?.scrollBackLines() ?? 0,
+    });
     while (this.sessionCache.size > CACHE_MEMORY_ENTRIES) {
       const oldest = this.sessionCache.keys().next().value;
       if (oldest === undefined) break;
@@ -1508,6 +1515,7 @@ class OtermApp {
       data: entry.data,
       cols: this.view?.term.cols ?? 0,
       rows: this.view?.term.rows ?? 0,
+      scrollBack: this.view?.scrollBackLines() ?? 0,
       savedAt: Date.now(),
     });
   }
