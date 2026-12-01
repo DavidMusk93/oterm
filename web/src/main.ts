@@ -200,23 +200,11 @@ class OtermApp {
     this.view = new OtermView(mount, {
       onInput: (data) => this.sendInput(data),
       onResize: (cols, rows) => {
+        // Automatic local fits NEVER send OP_RESIZE: tmux's reflow on a width
+        // change is lossy (it drops or duplicates wrapped lines), so the grid
+        // belongs to the session and only an explicit user click on the size
+        // badge (`fitSessionToScreen`) may change it.
         this.sizeBadge.textContent = `${cols}×${rows}`;
-        if (!this.activeSessionId) return;
-        // A local fit NEVER changes the session grid: tmux's reflow on a width
-        // change is lossy (it drops or duplicates wrapped lines), so the grid is
-        // the session's and only an explicit user action may change it. Just keep
-        // the font adapted to the adopted grid.
-        if (this.view.gridSize().cols !== cols) {
-          this.view.fitGridToViewport(this.view.gridSize().cols, this.view.gridSize().rows);
-          return;
-        }
-        const size = `${cols}x${rows}`;
-        // fitNow() already de-duplicates; this guards reconnects/attach paths too.
-        if (size === this.lastSentSize) return;
-        this.lastSentSize = size;
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(encodeResize(cols, rows));
-        }
       },
       onAck: (endSeq, byteCount) => {
         if (this.activeSessionId) {
@@ -1109,20 +1097,23 @@ class OtermApp {
     const cur = this.view.gridSize();
     const cols = info.cols ?? cur.cols;
     const rows = info.rows ?? cur.rows;
+    // Always lock onto the session's authoritative grid once attached, even if
+    // it happens to match our initial viewport — otherwise a later window resize
+    // or mobile keyboard toggle would re-wrap locally instead of scaling font.
+    this.followingPane = true;
+    this.view.setFollowingPane(true);
+    this.lastGridCols = cols;
+    this.lastSentSize = `${cols}x${rows}`;
+    this.sizeBadge.textContent = `${cols}×${rows}`;
     if (cols === cur.cols && rows === cur.rows) return;
     const colsChanged = cols !== cur.cols;
     if (colsChanged) this.bufferTrusted = false;
-    this.lastGridCols = cols;
     // The grid is about to change: predicted glyphs were positioned for the old
     // layout, they can only show up as duplicates now.
     this.localEcho?.clear();
     this.autocomplete?.clear();
-    this.followingPane = true;
-    this.view.setFollowingPane(true);
     this.view.fitGridToViewport(cols, rows);
-    // Remember the pane's size as "already negotiated", otherwise the next fit
-    // would consider its own (bigger) size already sent and never learn that the
-    // pane did not follow it.
+    // Remember the pane's size as "already negotiated"
     this.lastSentSize = `${this.view.term.cols}x${this.view.term.rows}`;
     if (colsChanged) {
       // Local reflow cannot be trusted: resync from the server screen, using the
@@ -1143,11 +1134,10 @@ class OtermApp {
     const prev = this.view.gridSize();
     this.view.setFollowingPane(false);
     const { cols, rows } = this.view.fitNow();
+    this.view.setFollowingPane(true);
     if (cols !== prev.cols || rows !== prev.rows) {
+      this.lastSentSize = `${cols}x${rows}`;
       this.ws.send(encodeResize(cols, rows));
-      this.view.setFollowingPane(true);
-    } else {
-      this.view.setFollowingPane(true);
     }
   }
 
