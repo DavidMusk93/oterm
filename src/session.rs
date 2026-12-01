@@ -76,6 +76,9 @@ pub struct TerminalSession {
     alive: AtomicBool,
     exit_code: Mutex<Option<i32>>,
     clients: AtomicUsize,
+    /// Grid requested by each attached browser, keyed by a server-side client id.
+    /// The pane is sized to the smallest of them (see `resize_for_client`).
+    client_grids: Mutex<HashMap<u64, (u16, u16)>>,
     child_killer: Mutex<Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>>,
     cached_context: RwLock<Option<(Instant, SessionContext)>>,
 }
@@ -298,6 +301,7 @@ impl TerminalSession {
             alive: AtomicBool::new(true),
             exit_code: Mutex::new(None),
             clients: AtomicUsize::new(0),
+            client_grids: Mutex::new(HashMap::new()),
             child_killer: Mutex::new(Some(killer)),
             cached_context: RwLock::new(None),
         });
@@ -433,13 +437,64 @@ impl TerminalSession {
         Ok(())
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+    /// Records one browser's grid and sizes the pane to the **smallest** attached
+    /// grid.
+    ///
+    /// Why smallest: a session has exactly one geometry and every client renders
+    /// the bytes authored for it. Picking the smallest keeps every viewer's text
+    /// identical and readable (the desktop scales its font up; a phone never has
+    /// to shrink below legibility), instead of one device re-wrapping the other's
+    /// screen — which is how half-split CJK glyphs and stray spaces appeared.
+    ///
+    /// Returns `true` when the pane geometry changed (caller fans it out).
+    pub fn resize_for_client(&self, client_id: u64, cols: u16, rows: u16) -> Result<bool> {
+        let target = {
+            let mut grids = self.client_grids.lock().unwrap();
+            grids.insert(
+                client_id,
+                (cols.clamp(2, 1000), rows.clamp(1, 500)),
+            );
+            Self::smallest_grid(&grids)
+        };
+        match target {
+            Some((c, r)) => self.resize(c, r),
+            None => Ok(false),
+        }
+    }
+
+    /// Drops a detached client's grid; the pane grows back when it was the
+    /// smallest one.
+    pub fn release_client(&self, client_id: u64) -> Result<bool> {
+        let target = {
+            let mut grids = self.client_grids.lock().unwrap();
+            grids.remove(&client_id);
+            Self::smallest_grid(&grids)
+        };
+        match target {
+            Some((c, r)) => self.resize(c, r),
+            None => Ok(false),
+        }
+    }
+
+    fn smallest_grid(grids: &HashMap<u64, (u16, u16)>) -> Option<(u16, u16)> {
+        grids
+            .values()
+            .fold(None, |acc: Option<(u16, u16)>, (c, r)| match acc {
+                None => Some((*c, *r)),
+                Some((ac, ar)) => Some((ac.min(*c), ar.min(*r))),
+            })
+    }
+
+    /// Resizes the pane. Returns `true` when the grid actually changed, so the
+    /// caller can broadcast the new geometry to every other client (one geometry
+    /// per session is what keeps clients from re-wrapping each other's bytes).
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<bool> {
         let cols = cols.clamp(2, 1000);
         let rows = rows.clamp(1, 500);
         {
             let mut size = self.size.lock().unwrap();
             if *size == (cols, rows) {
-                return Ok(());
+                return Ok(false);
             }
             *size = (cols, rows);
         }
@@ -452,7 +507,7 @@ impl TerminalSession {
                 pixel_height: 0,
             })
             .map_err(|e| anyhow!("PTY resize failed: {e}"))?;
-        Ok(())
+        Ok(true)
     }
 
     /// Subscribe to live output BEFORE taking a snapshot to guarantee zero gaps.

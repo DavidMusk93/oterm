@@ -123,6 +123,11 @@ class OtermApp {
 
   /// Device-local screen cache: id -> serialized screen + the byte offset it
   /// corresponds to. Purely a head start; a server snapshot always wins.
+  /// True while we render another client's grid (we are not the size owner).
+  private followingPane = false;
+  /// Session id whose pane we are actually attached to; input before this is
+  /// buffered instead of being written into the void.
+  private attachedSessionId: string | null = null;
   private sessionCache = new Map<string, { data: string; seq: bigint; scrollBack: number }>();
   private cacheSaveTimer: number | null = null;
   private renames = new Map<string, PendingRename>();
@@ -299,6 +304,8 @@ class OtermApp {
         // WebGL contexts can be dropped while backgrounded: re-acquire and
         // repaint instead of leaving a blank or DOM-rendered grid behind.
         this.view?.handleVisibility(true);
+        // The device the user just came back to becomes the geometry owner.
+        this.claimPaneOwnership();
       } else {
         // Never leave the last keystroke sitting in the batch buffer, and take a
         // cache snapshot while the page is still allowed to do work.
@@ -416,6 +423,7 @@ class OtermApp {
         if (this.sheetOpen) return;
         const target = ev.target as HTMLElement | null;
         if (target?.closest(".sticky-pill")) return;
+        this.claimPaneOwnership();
         this.view.focus();
       },
       { passive: true }
@@ -706,6 +714,7 @@ class OtermApp {
 
   private lockSession(message: string): void {
     this.authenticated = false;
+    this.attachedSessionId = null;
     this.updateTitle();
     this.localEcho?.clear();
     this.autocomplete?.clear();
@@ -839,6 +848,8 @@ class OtermApp {
       return;
     }
     this.flushInput();
+    this.attachedSessionId = null;
+    this.followingPane = false;
     // Persist the outgoing screen under its own id *before* switching, so a
     // reload right after a switch still finds a cache entry.
     this.captureSessionCache(this.activeSessionId);
@@ -998,6 +1009,52 @@ class OtermApp {
       });
       this.sheetList.appendChild(item);
     }
+  }
+
+  /**
+   * Applies the session's authoritative geometry.
+   *
+   * A tmux session has exactly ONE grid, and the byte stream is authored for it.
+   * A client that keeps its own viewport-derived grid re-wraps those bytes, which
+   * is the root of half-split CJK glyphs, duplicated rows and stray spaces when
+   * two devices (phone 43x28, desktop 156x38) are attached at the same time.
+   *
+   * So: adopt the pane's grid, scale the font to fit, and — when the *columns*
+   * changed, i.e. the wrap layout changed — throw away the locally reflowed
+   * buffer and take the server's authoritative screen instead of trusting
+   * xterm's own reflow (which never matches tmux's).
+   */
+  private onSessionInfo(info: SessionInfo): void {
+    if (info.id !== this.activeSessionId) return;
+    this.attachedSessionId = info.id;
+    // Input typed before the attach was acknowledged is only now deliverable.
+    this.flushPendingInputs();
+    const cur = this.view.gridSize();
+    const cols = info.cols ?? cur.cols;
+    const rows = info.rows ?? cur.rows;
+    if (cols === cur.cols && rows === cur.rows) return;
+    const colsChanged = cols !== cur.cols;
+    this.followingPane = true;
+    this.view.setFollowingPane(true);
+    this.view.fitGridToViewport(cols, rows);
+    // Remember the pane's size as "already negotiated", otherwise the next fit
+    // would consider its own (bigger) size already sent and never learn that the
+    // pane did not follow it.
+    this.lastSentSize = `${this.view.term.cols}x${this.view.term.rows}`;
+    if (colsChanged) {
+      // Local reflow cannot be trusted: resync from the server screen, using the
+      // *adopted* grid so this does not read as a new ownership claim.
+      this.attachGrid(cols, rows, 0n);
+    }
+    this.sizeBadge.textContent = `${this.view.term.cols}×${this.view.term.rows}`;
+  }
+
+  /** The device that the user is looking at / typing on owns the pane geometry. */
+  private claimPaneOwnership(): void {
+    if (!this.followingPane) return;
+    this.followingPane = false;
+    this.view.setFollowingPane(false);
+    this.view.scheduleFit();
   }
 
   /**
@@ -1404,6 +1461,7 @@ class OtermApp {
         }
         case "session": {
           this.mergeSessionInfo(frame.info);
+          this.onSessionInfo(frame.info);
           break;
         }
         case "auth_lock":
@@ -1520,6 +1578,12 @@ class OtermApp {
     });
   }
 
+  /** Sends ATTACH with an explicit grid (used for adopting, not claiming). */
+  private attachGrid(cols: number, rows: number, lastSeq: bigint): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.activeSessionId) return;
+    this.ws.send(encodeAttach(this.activeSessionId, lastSeq, cols, rows));
+  }
+
   private attachActiveSession(forceFullSnapshot: boolean): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.activeSessionId) {
       return;
@@ -1529,6 +1593,9 @@ class OtermApp {
     // `slice_from` answers a full snapshot for any offset ahead of its own end_seq.
     // No client-side epoch heuristic is needed (and a stale `sessions[].end_seq`
     // made that heuristic false-positive on busy sessions).
+    this.attachedSessionId = null;
+    this.followingPane = false;
+    this.view.setFollowingPane(false);
     const { cols, rows } = this.view.fitNow();
     const lastSeq = forceFullSnapshot
       ? 0n
@@ -1538,6 +1605,8 @@ class OtermApp {
 
   private sendInput(data: string): void {
     if (!this.authenticated) return;
+    // Typing is the strongest "this device is in use" signal: take the geometry.
+    this.claimPaneOwnership();
     // Optimistic paint first: the glyph must appear now, not after the WAN RTT.
     this.localEcho?.onUserInput(data);
     this.autocomplete?.onUserInput();
@@ -1565,8 +1634,10 @@ class OtermApp {
     if (this.outBuf.length === 0) return;
     const payload = this.outBuf;
     this.outBuf = "";
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(encodeInput(payload));
+    const attached =
+      this.ws?.readyState === WebSocket.OPEN && this.attachedSessionId === this.activeSessionId;
+    if (attached) {
+      this.ws!.send(encodeInput(payload));
       this.recordUserActivity(true);
       return;
     }

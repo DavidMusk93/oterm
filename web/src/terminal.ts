@@ -193,6 +193,13 @@ export class OtermView {
   private lastRows = 0;
   private readonly coarsePointer = window.matchMedia("(pointer: coarse)").matches;
   private writeQueue: Array<{ data: Uint8Array; endSeq: bigint; totalBytes: number; isLast: boolean }> = [];
+  private adoptingGrid = false;
+  /// The font size the user chose; adopting a pane grid may shrink below it but
+  /// never grows past it (see fitGridToViewport).
+  private readonly preferredFontSize: number;
+  /// While true the grid belongs to the pane (another device / the smallest
+  /// attached viewer): fit only the font, never re-negotiate cols/rows.
+  private followingGrid = false;
   private pumpScheduled = false;
 
   constructor(container: HTMLElement, callbacks: TerminalCallbacks) {
@@ -200,6 +207,7 @@ export class OtermView {
     this.callbacks = callbacks;
 
     const savedFont = Number(localStorage.getItem("oterm_font_size") || "14");
+    this.preferredFontSize = Math.min(24, Math.max(10, savedFont));
     const savedTheme = localStorage.getItem("oterm_theme") || "tokyo";
 
     this.term = new Terminal({
@@ -513,6 +521,65 @@ export class OtermView {
     }
   }
 
+  /**
+   * Renders the session's authoritative grid (`cols` x `rows`) instead of our own
+   * viewport-derived grid, scaling the font so the whole grid fits.
+   *
+   * Why: a session has exactly ONE geometry (the pane's). Bytes are authored for
+   * that geometry, so a client that lays them out in a different width re-wraps
+   * them — which is how half a Chinese character, duplicated rows and stray
+   * spaces used to appear when a phone and a desktop were attached at once.
+   */
+  public fitGridToViewport(cols: number, rows: number): void {
+    const term = this.term;
+    const box = this.container.getBoundingClientRect();
+    if (box.width < 24 || box.height < 24 || cols < 2 || rows < 1) return;
+    this.adoptingGrid = true;
+    let fontSize = term.options.fontSize ?? 14;
+    try {
+      for (let i = 0; i < 5; i++) {
+        term.options.fontSize = fontSize;
+        try {
+          this.fitAddon.fit();
+        } catch {
+          // container hidden during a transition; the final resize() still applies
+        }
+        if (term.cols === cols && term.rows === rows) break;
+        const ratio = Math.min(term.cols / cols, term.rows / rows);
+        if (!Number.isFinite(ratio) || ratio <= 0) break;
+        const next = Math.max(6, Math.min(32, fontSize * ratio));
+        if (Math.abs(next - fontSize) < 0.3) break;
+        fontSize = next;
+      }
+      // Never upscale past the user's preferred size: growing the font to fill a
+      // wide viewport would shrink the row count, and since the row count feeds
+      // back into the (smallest-wins) pane geometry that would shrink the session
+      // for every other viewer too.
+      const capped = Math.min(fontSize, this.preferredFontSize);
+      term.options.fontSize = Math.round(capped * 10) / 10;
+      term.resize(cols, rows);
+    } finally {
+      this.adoptingGrid = false;
+    }
+    this.lastCols = term.cols;
+    this.lastRows = term.rows;
+    try {
+      localStorage.setItem("oterm_font_size", String(Math.round(term.options.fontSize ?? 14)));
+    } catch {
+      // ignore quota/private mode
+    }
+    this.callbacks.onLayoutChanged?.();
+  }
+
+  /** Called when this client starts/stops owning the session geometry. */
+  public setFollowingPane(following: boolean): void {
+    this.followingGrid = following;
+  }
+
+  public gridSize(): { cols: number; rows: number } {
+    return { cols: this.term.cols, rows: this.term.rows };
+  }
+
   public scheduleFit(): void {
     if (this.resizeTimer !== null) {
       window.clearTimeout(this.resizeTimer);
@@ -528,6 +595,17 @@ export class OtermView {
     // keyboard animation) must never negotiate a degenerate PTY grid.
     const rect = this.container.getBoundingClientRect();
     if (rect.width < 24 || rect.height < 24) {
+      return { cols: this.term.cols, rows: this.term.rows };
+    }
+    // While following the pane's geometry we are *not* the size owner: a fit here
+    // would immediately re-wrap the screen and fight the other client.
+    if (this.adoptingGrid) {
+      return { cols: this.term.cols, rows: this.term.rows };
+    }
+    if (this.followingGrid) {
+      // Still adapt the font to the viewport (rotation, window resize), but keep
+      // the pane's cols/rows untouched.
+      this.fitGridToViewport(this.term.cols, this.term.rows);
       return { cols: this.term.cols, rows: this.term.rows };
     }
     try {

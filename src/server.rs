@@ -20,7 +20,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
@@ -588,18 +588,22 @@ async fn ws_handler(
 
 struct ClientGuard {
     session: Arc<TerminalSession>,
+    client_id: u64,
 }
 
 impl ClientGuard {
-    fn new(session: Arc<TerminalSession>) -> Self {
+    fn new(session: Arc<TerminalSession>, client_id: u64) -> Self {
         session.inc_clients();
-        Self { session }
+        Self { session, client_id }
     }
 }
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
         self.session.dec_clients();
+        // The pane may grow back now that this viewer is gone; the resulting
+        // geometry broadcast lets the remaining clients re-layout.
+        let _ = self.session.release_client(self.client_id);
     }
 }
 
@@ -608,7 +612,12 @@ enum BgMsg {
     Context(ContextPayload),
 }
 
+/// Monotonic id for one browser connection; used to arbitrate pane geometry
+/// (see `TerminalSession::resize_for_client`).
+static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
 async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
+    let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let mut attached: Option<ClientGuard> = None;
@@ -710,17 +719,26 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
 
                                 // Detach previous if switching tabs on same socket
                                 drop(attached.take());
-                                let _ = sess.resize(req.cols, req.rows);
+                                let resized = sess
+                                    .resize_for_client(client_id, req.cols, req.rows)
+                                    .unwrap_or(false);
                                 // Push cwd/fg-process/alt-screen state immediately instead of
                                 // waiting up to 2s: the client gates predictive local echo and
                                 // the context bar on this frame.
                                 ctx_tick.reset();
                                 let (rx, slice) = sess.subscribe_and_slice(req.last_seq);
-                                let guard = ClientGuard::new(Arc::clone(&sess));
+                                let guard = ClientGuard::new(Arc::clone(&sess), client_id);
 
-                                let info_frame = encode_json_frame(OP_SESSION, &sess.info());
+                                let info = sess.info();
+                                let info_frame = encode_json_frame(OP_SESSION, &info);
                                 if ws_tx.send(Message::Binary(info_frame)).await.is_err() {
                                     break;
+                                }
+                                // A new client just set the geometry: tell every other
+                                // client, otherwise it keeps rendering its own grid and
+                                // re-wraps bytes that were authored for this one.
+                                if resized {
+                                    let _ = state.session_events.send(info);
                                 }
 
                                 match slice {
@@ -791,7 +809,24 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                             }
                             Ok(ClientFrame::Resize { cols, rows }) => {
                                 if let Some(guard) = &attached {
-                                    let _ = guard.session.resize(cols, rows);
+                                    let changed = guard
+                                        .session
+                                        .resize_for_client(client_id, cols, rows)
+                                        .unwrap_or(false);
+                                    // Geometry is session-wide (the smallest attached grid
+                                    // wins), so the reply is the authoritative answer even
+                                    // when nothing changed: a client that asked for a bigger
+                                    // grid must learn the pane did not follow it, otherwise
+                                    // it keeps rendering a layout the bytes were not
+                                    // authored for.
+                                    let info = guard.session.info();
+                                    let frame = encode_json_frame(OP_SESSION, &info);
+                                    if ws_tx.send(Message::Binary(frame)).await.is_err() {
+                                        break;
+                                    }
+                                    if changed {
+                                        let _ = state.session_events.send(info);
+                                    }
                                 }
                             }
                             Ok(ClientFrame::Ack { seq }) => {

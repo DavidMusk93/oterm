@@ -15,6 +15,62 @@ interface CellMetrics {
   rows: number;
 }
 
+/**
+ * Terminal cell width of one code point: 1 for the ASCII/Latin case the predictor
+ * supports, 2 for wide (CJK, emoji), 0 for combining/zero-width, -1 for anything
+ * the overlay must not guess at.
+ *
+ * The overlay paints a plain DOM span, so it can only be correct for single-cell
+ * glyphs. Painting a wide glyph with a 1-cell `maxWidth` clips it in half, which
+ * is exactly the "garbled Chinese while typing" artifact — so the predictor simply
+ * stays out of the way for those.
+ */
+function charCells(cp: number): number {
+  if (cp === 0) return 0;
+  if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return -1;
+  if (
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    cp === 0x200b ||
+    cp === 0x200d
+  ) {
+    return 0;
+  }
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3041 && cp <= 0x33ff) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0x9fff) ||
+    (cp >= 0xa000 && cp <= 0xa4cf) ||
+    (cp >= 0xa960 && cp <= 0xa97f) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+/** Cells needed by `text`, or -1 when it contains something we must not predict. */
+function predictedCells(text: string): number {
+  let cells = 0;
+  for (const ch of text) {
+    const c = charCells(ch.codePointAt(0) ?? 0);
+    if (c !== 1) return -1;
+    cells += c;
+  }
+  return cells;
+}
+
 export function isInteractiveShell(fgCommand: string): boolean {
   const base = fgCommand.split("/").pop()?.replace(/^-/, "") ?? "";
   return SHELL_NAMES.has(base);
@@ -117,6 +173,12 @@ export class LocalEchoOverlay {
       this.clear();
       return;
     }
+    // Wide (CJK/emoji) or unknown-width glyphs cannot be predicted by a plain
+    // DOM span without clipping them; let the real echo paint those.
+    if (predictedCells(data) < 0) {
+      this.clear();
+      return;
+    }
     if (this.mode === "shell" && data.length !== 1) {
       this.clear();
       return;
@@ -154,8 +216,9 @@ export class LocalEchoOverlay {
       return;
     }
 
-    // Avoid painting past the right margin.
-    if (buf.cursorX + this.predicted.length + data.length > this.term.cols - 1) {
+    // Avoid painting past the right margin (cells, not UTF-16 units).
+    const cells = predictedCells(this.predicted + data);
+    if (cells < 0 || buf.cursorX + cells > this.term.cols - 1) {
       this.clear();
       return;
     }
@@ -303,7 +366,9 @@ export class LocalEchoOverlay {
     this.el.style.lineHeight = `${m.cellHeight}px`;
     this.el.style.fontFamily = this.term.options.fontFamily || "monospace";
     this.el.style.fontSize = `${this.term.options.fontSize || 14}px`;
-    this.el.style.maxWidth = `${Math.max(0, m.cellWidth * this.predicted.length + 2)}px`;
+    const cells = predictedCells(this.predicted);
+    this.el.style.whiteSpace = "pre";
+    this.el.style.maxWidth = `${Math.max(0, m.cellWidth * (cells < 0 ? 0 : cells) + 2)}px`;
     this.el.style.color = theme?.foreground || "#c0caf5";
     this.el.style.backgroundColor = theme?.background || "#131620";
     this.el.classList.remove("hidden");
