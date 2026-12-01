@@ -72,8 +72,11 @@ pub struct TerminalSession {
     writer: Mutex<Box<dyn Write + Send>>,
     ring: Mutex<SeqRingBuffer>,
     tx: broadcast::Sender<OutputChunk>,
+    blocks: Mutex<crate::blocks::BlockTracker>,
+    block_tx: broadcast::Sender<crate::blocks::BlockEvent>,
     size: Mutex<(u16, u16)>,
     alive: AtomicBool,
+    bracketed_paste: AtomicBool,
     exit_code: Mutex<Option<i32>>,
     clients: AtomicUsize,
     child_killer: Mutex<Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>>,
@@ -132,11 +135,7 @@ impl TerminalSession {
         let created_at_ms = now_ms();
         let tmux_name = format!("{TMUX_SESSION_PREFIX}{id}");
 
-        let shell_cmd = if shell.ends_with("bash") || shell.ends_with("zsh") {
-            format!("exec {} -l", shell_escape(shell))
-        } else {
-            format!("exec {}", shell_escape(shell))
-        };
+        let shell_cmd = crate::shell_init::build_integrated_shell_command(shell);
 
         ensure_tmux_server(socket, conf);
 
@@ -273,6 +272,8 @@ impl TerminalSession {
             .context("failed to take PTY writer")?;
 
         let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
+        let (block_tx, _brx) = broadcast::channel(BROADCAST_CAPACITY);
+        let blocks = crate::blocks::BlockTracker::new(fallback_cwd.to_string_lossy().to_string());
         let mut ring = SeqRingBuffer::new(ring_capacity);
         if let Some(seed) = initial_seed {
             if !seed.is_empty() {
@@ -294,8 +295,11 @@ impl TerminalSession {
             writer: Mutex::new(writer),
             ring: Mutex::new(ring),
             tx,
+            blocks: Mutex::new(blocks),
+            block_tx,
             size: Mutex::new((cols, rows)),
             alive: AtomicBool::new(true),
+            bracketed_paste: AtomicBool::new(false),
             exit_code: Mutex::new(None),
             clients: AtomicUsize::new(0),
             child_killer: Mutex::new(Some(killer)),
@@ -307,16 +311,45 @@ impl TerminalSession {
             .name(format!("oterm-pty-{id}"))
             .spawn(move || {
                 let mut buf = vec![0u8; PTY_READ_BUF_SIZE];
+                let mut bp_tail: Vec<u8> = Vec::with_capacity(16);
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
                             let data = Bytes::copy_from_slice(&buf[..n]);
+                            if let Some(bp) = scan_bracketed_paste(&mut bp_tail, &data) {
+                                sess_reader.bracketed_paste.store(bp, Ordering::Relaxed);
+                            }
                             let end_seq = {
                                 let mut ring = sess_reader.ring.lock().unwrap();
                                 ring.push(data.clone())
                             };
-                            let _ = sess_reader.tx.send(OutputChunk { end_seq, data });
+                            let _ = sess_reader.tx.send(OutputChunk {
+                                end_seq,
+                                data: data.clone(),
+                            });
+
+                            let (cwd_str, git_branch) = {
+                                let cached = sess_reader.cached_context.read().unwrap();
+                                if let Some((_, ctx)) = cached.as_ref() {
+                                    (
+                                        ctx.cwd.to_string_lossy().to_string(),
+                                        ctx.git_branch.clone(),
+                                    )
+                                } else {
+                                    (
+                                        sess_reader.fallback_cwd.to_string_lossy().to_string(),
+                                        None,
+                                    )
+                                }
+                            };
+                            let block_events = {
+                                let mut bt = sess_reader.blocks.lock().unwrap();
+                                bt.feed(&data, &cwd_str, git_branch)
+                            };
+                            for ev in block_events {
+                                let _ = sess_reader.block_tx.send(ev);
+                            }
                         }
                         Err(e) => {
                             debug!("PTY read ended for session {}: {}", sess_reader.id, e);
@@ -486,6 +519,21 @@ impl TerminalSession {
         (rx, slice)
     }
 
+    pub fn subscribe_blocks(
+        &self,
+    ) -> (
+        broadcast::Receiver<crate::blocks::BlockEvent>,
+        crate::blocks::BlockSyncPayload,
+    ) {
+        let rx = self.block_tx.subscribe();
+        let snap = self.blocks.lock().unwrap().snapshot(&self.id);
+        (rx, snap)
+    }
+
+    pub fn block_snapshot(&self) -> crate::blocks::BlockSyncPayload {
+        self.blocks.lock().unwrap().snapshot(&self.id)
+    }
+
     pub fn slice_from(&self, last_seq: u64) -> ReplaySlice {
         self.ring.lock().unwrap().slice_from(last_seq)
     }
@@ -495,7 +543,8 @@ impl TerminalSession {
     /// into ~15-35 KiB so unlock/reconnect converges to the latest screen state instantaneously.
     pub fn capture_fast_snapshot(&self, max_history: usize) -> Option<Bytes> {
         let (sock, tname) = (self.tmux_socket.as_deref()?, self.tmux_session.as_deref()?);
-        capture_tmux_pane_snapshot(sock, tname, max_history)
+        let bp = self.bracketed_paste.load(Ordering::Relaxed);
+        capture_tmux_pane_snapshot(sock, tname, max_history, bp)
     }
 
     pub fn capture_full_snapshot(&self) -> Option<Bytes> {
@@ -939,10 +988,46 @@ fn configure_tmux_session(socket: &str, tmux_name: &str, id: &str, name: &str, c
 }
 
 fn capture_tmux_pane_history(socket: &str, tmux_name: &str) -> Option<Bytes> {
-    capture_tmux_pane_snapshot(socket, tmux_name, 5000)
+    capture_tmux_pane_snapshot(socket, tmux_name, 5000, false)
 }
 
-fn capture_tmux_pane_snapshot(socket: &str, tmux_name: &str, max_history: usize) -> Option<Bytes> {
+/// Scans a streaming PTY output chunk (preserving a small tail across chunk
+/// boundaries) for DEC private mode 2004 (`\x1b[?2004h` / `\x1b[?2004l`).
+/// Returns `Some(true/false)` reflecting the last toggle seen in this chunk.
+fn scan_bracketed_paste(tail: &mut Vec<u8>, chunk: &[u8]) -> Option<bool> {
+    const ENABLE: &[u8] = b"\x1b[?2004h";
+    const DISABLE: &[u8] = b"\x1b[?2004l";
+    let mut combined = Vec::with_capacity(tail.len() + chunk.len());
+    combined.extend_from_slice(tail);
+    combined.extend_from_slice(chunk);
+
+    let mut result = None;
+    let mut i = 0;
+    while i + 8 <= combined.len() {
+        let win = &combined[i..i + 8];
+        if win == ENABLE {
+            result = Some(true);
+            i += 8;
+        } else if win == DISABLE {
+            result = Some(false);
+            i += 8;
+        } else {
+            i += 1;
+        }
+    }
+
+    tail.clear();
+    let keep = combined.len().min(7);
+    tail.extend_from_slice(&combined[combined.len() - keep..]);
+    result
+}
+
+fn capture_tmux_pane_snapshot(
+    socket: &str,
+    tmux_name: &str,
+    max_history: usize,
+    bracketed_paste: bool,
+) -> Option<Bytes> {
     // One round-trip also carries the terminal-mode flags the snapshot cannot
     // express: a collapsed snapshot is *content only*, so without this preamble
     // the browser client would silently lose mouse tracking, bracketed paste and
@@ -1034,7 +1119,7 @@ fn capture_tmux_pane_snapshot(socket: &str, tmux_name: &str, max_history: usize)
         rendered.push_str(&format!("\x1b[{up}A"));
     }
     rendered.push_str(&format!("\x1b[{}G", cursor_x + 1));
-    rendered.push_str(&terminal_mode_preamble(socket, tmux_name, &flag));
+    rendered.push_str(&terminal_mode_preamble(socket, tmux_name, &flag, bracketed_paste));
 
     Some(Bytes::from(rendered))
 }
@@ -1053,6 +1138,7 @@ fn terminal_mode_preamble(
     socket: &str,
     tmux_name: &str,
     flag: &dyn Fn(usize) -> bool,
+    bracketed_paste: bool,
 ) -> String {
     let mut modes = String::with_capacity(48);
     if tmux_option_is(socket, tmux_name, "mouse", "on") {
@@ -1075,7 +1161,9 @@ fn terminal_mode_preamble(
         }
     }
     // Bracketed paste keeps multi-line pastes atomic (\x1b[200~...\x1b[201~).
-    if flag(9) {
+    // tmux has no reliable format flag for mode 2004, so we combine the flag
+    // with the PTY stream tracker (`bracketed_paste`).
+    if bracketed_paste || flag(9) {
         modes.push_str("\x1b[?2004h");
     }
     // Application cursor keys / application keypad, as requested by the pane.
@@ -1271,6 +1359,16 @@ mod tests {
         assert_eq!(out.chars().count(), MAX_SESSION_NAME_CHARS);
         // Char-based, not byte-based: 48 CJK chars are 144 bytes but valid UTF-8.
         assert_eq!(out.len(), MAX_SESSION_NAME_CHARS * 3);
+    }
+
+    #[test]
+    fn scan_bracketed_paste_handles_split_chunks() {
+        let mut tail = Vec::new();
+        assert_eq!(scan_bracketed_paste(&mut tail, b"hello \x1b[?20"), None);
+        assert_eq!(scan_bracketed_paste(&mut tail, b"04h world"), Some(true));
+        assert_eq!(scan_bracketed_paste(&mut tail, b"still on"), None);
+        assert_eq!(scan_bracketed_paste(&mut tail, b"\x1b[?2004"), None);
+        assert_eq!(scan_bracketed_paste(&mut tail, b"l done"), Some(false));
     }
 
     #[test]

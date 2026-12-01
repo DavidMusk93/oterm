@@ -1,11 +1,13 @@
 mod assets;
 mod auth;
+mod blocks;
 mod complete;
 mod config;
 mod protocol;
 mod ringbuf;
 mod server;
 mod session;
+mod shell_init;
 
 use anyhow::Result;
 use clap::Parser;

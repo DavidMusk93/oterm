@@ -17,6 +17,8 @@ export const OP_AUTH_LOCK = 0x15;
 export const OP_ERROR = 0x16;
 export const OP_COMPLETE_RES = 0x17;
 export const OP_CONTEXT = 0x18;
+export const OP_BLOCK_SYNC = 0x19;
+export const OP_BLOCK_EVENT = 0x1A;
 
 export const SNAPSHOT_FLAG_FULL_RESET = 0x01;
 
@@ -54,6 +56,31 @@ export interface ContextInfo {
   echo_enabled?: boolean;
 }
 
+export interface WarpBlock {
+  id: number;
+  command: string;
+  cwd: string;
+  git_branch?: string;
+  started_at_ms: number;
+  finished_at_ms?: number;
+  exit_code?: number;
+  output: string;
+  truncated: boolean;
+}
+
+export interface BlockSyncPayload {
+  session_id: string;
+  osc133_active: boolean;
+  cwd: string;
+  blocks: WarpBlock[];
+}
+
+export type BlockEvent =
+  | { kind: "prompt_ready"; cwd: string }
+  | { kind: "block_start"; block: WarpBlock }
+  | { kind: "block_append"; id: number; chunk: string; truncated: boolean }
+  | { kind: "block_finish"; id: number; exit_code: number; finished_at_ms: number };
+
 export type ServerFrame =
   | { type: "output"; endSeq: bigint; data: Uint8Array }
   | { type: "snapshot"; endSeq: bigint; fullReset: boolean; data: Uint8Array }
@@ -62,7 +89,9 @@ export type ServerFrame =
   | { type: "auth_lock"; reason: string; ttl: number }
   | { type: "error"; code: string; message: string }
   | { type: "complete_res"; seq: number; items: CompletionItem[] }
-  | { type: "context"; info: ContextInfo };
+  | { type: "context"; info: ContextInfo }
+  | { type: "block_sync"; payload: BlockSyncPayload }
+  | { type: "block_event"; event: BlockEvent };
 
 export function encodeInput(strOrBytes: string | Uint8Array): Uint8Array {
   const payload = typeof strOrBytes === "string" ? textEncoder.encode(strOrBytes) : strOrBytes;
@@ -193,6 +222,14 @@ export function decodeServerFrame(buffer: ArrayBuffer): ServerFrame | null {
     case OP_CONTEXT: {
       const info = JSON.parse(textDecoder.decode(bytes.subarray(1))) as ContextInfo;
       return { type: "context", info };
+    }
+    case OP_BLOCK_SYNC: {
+      const payload = JSON.parse(textDecoder.decode(bytes.subarray(1))) as BlockSyncPayload;
+      return { type: "block_sync", payload };
+    }
+    case OP_BLOCK_EVENT: {
+      const event = JSON.parse(textDecoder.decode(bytes.subarray(1))) as BlockEvent;
+      return { type: "block_event", event };
     }
     default:
       return null;

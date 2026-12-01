@@ -209,6 +209,8 @@ export class OtermView {
   /// The font size the user chose; adopting a pane grid may shrink below it but
   /// never grows past it (see fitGridToViewport).
   private preferredFontSize: number;
+  private readonly defaultFontSize: number;
+  private readonly fontStorageKey: string;
   /// While true the grid belongs to the pane (another device / the smallest
   /// attached viewer): fit only the font, never re-negotiate cols/rows.
   private followingGrid = false;
@@ -218,17 +220,20 @@ export class OtermView {
     this.container = container;
     this.callbacks = callbacks;
 
-    const rawSavedFont = Number(localStorage.getItem("oterm_font_size") || "14");
-    // Recover cleanly if an earlier build corrupted oterm_font_size to < 12px
-    const savedFont = Number.isFinite(rawSavedFont) && rawSavedFont >= 12 ? rawSavedFont : 14;
+    this.defaultFontSize = this.coarsePointer ? 16 : 14;
+    this.fontStorageKey = this.coarsePointer ? "oterm_font_size_mobile" : "oterm_font_size";
+    const rawSavedFont = Number(localStorage.getItem(this.fontStorageKey) || String(this.defaultFontSize));
+    // Recover cleanly if an earlier build corrupted the stored font size to < 12px
+    const savedFont = Number.isFinite(rawSavedFont) && rawSavedFont >= 12 ? rawSavedFont : this.defaultFontSize;
     if (rawSavedFont < 12) {
       try {
-        localStorage.setItem("oterm_font_size", "14");
+        localStorage.setItem(this.fontStorageKey, String(this.defaultFontSize));
       } catch {
         // ignore
       }
     }
     this.preferredFontSize = Math.min(24, Math.max(10, savedFont));
+    document.documentElement.style.setProperty("--warp-font-size", `${this.preferredFontSize}px`);
     const savedTheme = localStorage.getItem("oterm_theme") || "tokyo";
 
     this.term = new Terminal({
@@ -345,6 +350,8 @@ export class OtermView {
       ta.setAttribute("autocapitalize", "off");
       ta.setAttribute("autocomplete", "off");
       ta.setAttribute("spellcheck", "false");
+      // 16px prevents iOS Safari from auto-zooming the viewport on focus.
+      ta.style.fontSize = "16px";
     }
   }
 
@@ -405,7 +412,7 @@ export class OtermView {
         }
         if (ev.key === "0") {
           ev.preventDefault();
-          this.setFontSize(14);
+          this.setFontSize(this.defaultFontSize);
           return false;
         }
       }
@@ -668,7 +675,18 @@ export class OtermView {
     // The WebGL renderer caches glyphs tinted with the old palette.
     this.webglAddon?.clearTextureAtlas();
     localStorage.setItem("oterm_theme", name);
-    document.documentElement.style.setProperty("--term-bg", theme.background || "#131620");
+    const root = document.documentElement.style;
+    root.setProperty("--term-bg", theme.background || "#131620");
+    root.setProperty("--term-fg", theme.foreground || "#c0caf5");
+    const palette = [
+      theme.black, theme.red, theme.green, theme.yellow,
+      theme.blue, theme.magenta, theme.cyan, theme.white,
+      theme.brightBlack, theme.brightRed, theme.brightGreen, theme.brightYellow,
+      theme.brightBlue, theme.brightMagenta, theme.brightCyan, theme.brightWhite,
+    ];
+    palette.forEach((c, idx) => {
+      if (c) root.setProperty(`--ansi-${idx}`, c);
+    });
     try {
       this.term.refresh(0, Math.max(0, this.term.rows - 1));
     } catch {
@@ -677,17 +695,23 @@ export class OtermView {
     this.callbacks.onLayoutChanged?.();
   }
 
-  public adjustFontSize(delta: number): void {
-    const current = this.term.options.fontSize ?? 14;
-    this.setFontSize(current + delta);
+  public adjustFontSize(delta: number): number {
+    const current = this.term.options.fontSize ?? this.defaultFontSize;
+    return this.setFontSize(current + delta);
   }
 
-  public setFontSize(size: number): void {
+  public setFontSize(size: number): number {
     const clamped = Math.min(24, Math.max(10, size));
     this.preferredFontSize = clamped;
     this.term.options.fontSize = clamped;
-    localStorage.setItem("oterm_font_size", String(clamped));
+    document.documentElement.style.setProperty("--warp-font-size", `${clamped}px`);
+    try {
+      localStorage.setItem(this.fontStorageKey, String(clamped));
+    } catch {
+      // ignore
+    }
     this.fitNow();
+    return clamped;
   }
 
   public searchNext(query: string, opts: { regex: boolean; caseSensitive: boolean }): void {

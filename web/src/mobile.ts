@@ -8,12 +8,15 @@ export interface MobileController {
 export function initMobileSupport(
   onSendInput: (data: string) => void,
   onPaste: () => void,
-  onViewportResize: () => void
+  onViewportResize: () => void,
+  onFontAdjust?: (delta: number) => void
 ): MobileController {
   const bar = document.getElementById("mobile-bar")!;
   const ctrlBtn = document.getElementById("mod-ctrl")!;
   const altBtn = document.getElementById("mod-alt")!;
   const pasteBtn = document.getElementById("btn-mobile-paste")!;
+  const fontDecBtn = document.getElementById("btn-mobile-font-dec");
+  const fontIncBtn = document.getElementById("btn-mobile-font-inc");
 
   let stickyCtrl = false;
   let stickyAlt = false;
@@ -23,17 +26,9 @@ export function initMobileSupport(
     bar.classList.remove("hidden");
   }
 
-  // VirtualKeyboard API (Chromium Android)
-  const navAny = navigator as Navigator & {
-    virtualKeyboard?: { overlaysContent: boolean };
-  };
-  if (navAny.virtualKeyboard) {
-    try {
-      navAny.virtualKeyboard.overlaysContent = true;
-    } catch {
-      // Ignore if unsupported
-    }
-  }
+  // Note: do NOT set `navigator.virtualKeyboard.overlaysContent = true` here —
+  // index.html uses `interactive-widget=resizes-content` so Chromium Android
+  // shrinks the layout viewport cleanly above the soft keyboard.
 
   // visualViewport resize sync (iOS Safari + Android Chrome)
   // Coalesce to one rAF and ignore sub-pixel churn: the old code re-fit the
@@ -44,8 +39,13 @@ export function initMobileSupport(
   let syncRaf: number | null = null;
   const applyViewport = () => {
     const vv = window.visualViewport;
+    // Snap back any iOS Safari viewport scroll drift when the soft keyboard opens.
+    if (vv && (vv.offsetTop !== 0 || vv.offsetLeft !== 0)) {
+      window.scrollTo(0, 0);
+    }
     const h = Math.round(vv ? vv.height : window.innerHeight);
     const w = Math.round(vv ? vv.width : window.innerWidth);
+    if (h < 100 || w < 100) return;
     if (h === lastH && w === lastW) return;
     lastH = h;
     lastW = w;
@@ -119,6 +119,14 @@ export function initMobileSupport(
     }
     if (btn === pasteBtn) {
       onPaste();
+      return;
+    }
+    if (btn === fontDecBtn) {
+      onFontAdjust?.(-1);
+      return;
+    }
+    if (btn === fontIncBtn) {
+      onFontAdjust?.(1);
       return;
     }
 

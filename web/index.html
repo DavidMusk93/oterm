@@ -2,12 +2,12 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content" />
   <meta name="theme-color" content="#131620" />
   <title>oterm</title>
   <link rel="icon" type="image/svg+xml" href="./logo.svg?v=4" />
   <link rel="stylesheet" href="./xterm.css" />
-  <link rel="stylesheet" href="./styles.css?v=5" />
+  <link rel="stylesheet" href="./styles.css?v=7" />
 </head>
 <body>
   <div id="app">
@@ -31,6 +31,7 @@
       </div>
 
       <div class="topbar-right">
+        <button id="btn-render-mode" class="mode-pill" title="Toggle Warp Blocks / Raw Terminal">Blocks</button>
         <span id="size-badge" class="badge hide-sm">80×24</span>
         <button id="btn-search" class="icon-btn" title="Search scrollback (Ctrl+Shift+F)">⌕</button>
         <button id="btn-font-dec" class="icon-btn hide-sm" title="Decrease font (Ctrl+-)">A-</button>
@@ -66,6 +67,39 @@
     </div>
 
     <main id="terminal-wrap">
+      <div id="warp-view" class="warp-view hidden">
+        <div id="warp-blocks-scroll" class="warp-blocks-scroll">
+          <div id="warp-blocks-empty" class="warp-empty">
+            <div class="warp-empty-title">Warp Block Mode</div>
+            <div class="warp-empty-sub">Run commands below — native wrapping, crisp text, auto TUI handoff.</div>
+          </div>
+          <div id="warp-blocks-list" class="warp-blocks-list"></div>
+        </div>
+        <button id="btn-warp-latest" class="warp-latest-btn hidden" title="Jump to latest output">↓ Latest</button>
+        <div id="warp-input-bar" class="warp-input-bar">
+          <div class="warp-input-meta">
+            <span id="warp-input-cwd" class="ctx-chip ctx-cwd">~</span>
+            <span id="warp-input-branch" class="ctx-chip ctx-branch hidden"></span>
+            <span class="warp-input-hint hide-sm">Enter run · Shift+Enter newline · ↑↓ history</span>
+          </div>
+          <div class="warp-input-row">
+            <span class="warp-prompt-glyph" aria-hidden="true">❯</span>
+            <textarea
+              id="warp-input"
+              class="warp-input"
+              rows="1"
+              placeholder="Run a command..."
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              enterkeyhint="send"
+            ></textarea>
+            <button id="btn-warp-stop" class="warp-stop-btn hidden" type="button" title="Interrupt (Ctrl+C)">^C</button>
+            <button id="btn-warp-send" class="warp-send-btn" type="button" title="Run command (Enter)">↵</button>
+          </div>
+        </div>
+      </div>
       <div id="terminal-mount"></div>
       <div id="local-echo" class="local-echo hidden"></div>
       <div id="ac-ghost" class="ac-ghost hidden"></div>
@@ -109,6 +143,8 @@
       <button data-seq="\x1b[5~">PgUp</button>
       <button data-seq="\x1b[6~">PgDn</button>
       <button id="btn-mobile-paste">Paste</button>
+      <button id="btn-mobile-font-dec" aria-label="Decrease font size">A-</button>
+      <button id="btn-mobile-font-inc" aria-label="Increase font size">A+</button>
     </div>
 
     <!-- Mobile session switcher (bottom sheet) -->
@@ -196,6 +232,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=4"></script>
+  <script type="module" src="./app.js?v=7"></script>
 </body>
 </html>

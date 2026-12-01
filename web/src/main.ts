@@ -11,6 +11,8 @@ import {
   type SessionInfo,
 } from "./protocol";
 import { OtermView } from "./terminal";
+import { WarpBlocksView } from "./blocks_view";
+import { WarpInputBar } from "./input_bar";
 import { initMobileSupport, initTouchScroll, type MobileController } from "./mobile";
 import { AutocompleteController } from "./autocomplete";
 import { LocalEchoOverlay, isInteractiveShell } from "./local_echo";
@@ -85,9 +87,16 @@ function normalizeSessionName(raw: string): string {
 
 class OtermApp {
   private view!: OtermView;
+  private warpBlocks!: WarpBlocksView;
+  private warpInput!: WarpInputBar;
   private mobile!: MobileController;
   private autocomplete!: AutocompleteController;
   private localEcho!: LocalEchoOverlay;
+  private userRenderMode: "auto" | "raw" = "auto";
+  private effectiveRenderMode: "blocks" | "raw" = "raw";
+  private osc133Active = false;
+  private ctxAltScreen = false;
+  private ctxEchoEnabled = true;
   private ws: WebSocket | null = null;
   private sessions: SessionInfo[] = [];
   private activeSessionId: string | null = localStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
@@ -166,6 +175,10 @@ class OtermApp {
   private renameCancel = document.getElementById("rename-cancel")!;
   private toastEl = document.getElementById("toast")!;
   private btnLock = document.getElementById("btn-lock")!;
+  private btnRenderMode = document.getElementById("btn-render-mode")!;
+  private warpViewEl = document.getElementById("warp-view")!;
+  private terminalMountEl = document.getElementById("terminal-mount")!;
+  private contextBarEl = document.getElementById("context-bar")!;
   private btnAcToggle = document.getElementById("btn-ac-toggle")!;
   private stickyPill = document.getElementById("sticky-history-pill")!;
   private stickyLinesText = document.getElementById("sticky-lines-text")!;
@@ -194,8 +207,20 @@ class OtermApp {
   public async start(): Promise<void> {
     this.mobile = initMobileSupport(
       (data) => this.sendInput(data),
-      () => this.view.pasteFromClipboard(),
-      () => this.view?.scheduleFit()
+      () => {
+        if (this.effectiveRenderMode === "blocks") {
+          navigator.clipboard?.readText().then((text) => {
+            if (text) this.warpInput.setDraft(text);
+          }).catch(() => {});
+        } else {
+          this.view.pasteFromClipboard();
+        }
+      },
+      () => this.view?.scheduleFit(),
+      (delta) => {
+        const size = this.view.adjustFontSize(delta);
+        this.toast(`Font: ${size}px`);
+      }
     );
 
     const mount = document.getElementById("terminal-mount")!;
@@ -250,6 +275,31 @@ class OtermApp {
     });
 
     const terminalWrap = document.getElementById("terminal-wrap")!;
+    this.warpBlocks = new WarpBlocksView(
+      document.getElementById("warp-blocks-scroll")!,
+      document.getElementById("warp-blocks-list")!,
+      document.getElementById("warp-blocks-empty")!,
+      document.getElementById("btn-warp-latest")!,
+      {
+        onRerunCommand: (cmd) => {
+          this.submitWarpCommand(cmd);
+        },
+        onCopySuccess: (label) => this.toast(label),
+        onRunningChange: (running) => this.warpInput?.setRunning(running),
+      }
+    );
+    this.warpInput = new WarpInputBar(
+      document.getElementById("warp-input-bar")!,
+      document.getElementById("warp-input") as HTMLTextAreaElement,
+      document.getElementById("btn-warp-send") as HTMLButtonElement,
+      document.getElementById("btn-warp-stop") as HTMLButtonElement,
+      document.getElementById("warp-input-cwd")!,
+      document.getElementById("warp-input-branch")!,
+      {
+        onSubmitCommand: (cmd) => this.submitWarpCommand(cmd),
+        onSendRaw: (data) => this.sendInput(data),
+      }
+    );
     this.localEcho = new LocalEchoOverlay(
       this.view.term,
       terminalWrap,
@@ -283,7 +333,8 @@ class OtermApp {
     // history instead of doing nothing.
     initTouchScroll({
       element: document.getElementById("terminal-wrap")!,
-      mouseMode: () => this.view.term.modes.mouseTrackingMode !== "none",
+      mouseMode: () =>
+        this.effectiveRenderMode === "raw" && this.view.term.modes.mouseTrackingMode !== "none",
       cellSize: () => {
         const screen = document.querySelector<HTMLElement>(".xterm-screen");
         const term = this.view.term;
@@ -379,6 +430,22 @@ class OtermApp {
       this.view.focus();
     });
 
+    // Render mode toggle (Warp Blocks <-> Raw Terminal)
+    this.btnRenderMode.addEventListener("click", () => {
+      if (this.userRenderMode === "auto") {
+        this.userRenderMode = "raw";
+        this.toast("Switched to Raw Terminal");
+      } else {
+        this.userRenderMode = "auto";
+        if (!this.osc133Active) {
+          this.toast("Block Mode needs a new session (OSC 133)");
+        } else {
+          this.toast("Switched to Warp Blocks");
+        }
+      }
+      this.updateRenderMode();
+    });
+
     // Mobile bar toggle
     document.getElementById("btn-mobile-bar")!.addEventListener("click", () => {
       this.mobile.toggleBar();
@@ -455,8 +522,12 @@ class OtermApp {
       "pointerdown",
       (ev) => {
         if (this.sheetOpen) return;
+        if (this.effectiveRenderMode === "blocks") return;
         const target = ev.target as HTMLElement | null;
         if (target?.closest(".sticky-pill")) return;
+        if (this.followingPane && document.visibilityState === "visible") {
+          this.fitSessionToScreen();
+        }
         this.view.focus();
       },
       { passive: true }
@@ -1583,8 +1654,29 @@ class OtermApp {
           const echoEnabled = frame.info.echo_enabled !== false;
           const shellSafe =
             !frame.info.alt_screen && echoEnabled && isInteractiveShell(frame.info.fg_command);
+          this.ctxAltScreen = frame.info.alt_screen;
+          this.ctxEchoEnabled = echoEnabled;
+          this.warpInput?.setContext(frame.info.cwd, frame.info.git_branch);
           this.localEcho?.updateContext(frame.info.alt_screen, echoEnabled, frame.info.fg_command);
           this.autocomplete?.updateContext(shellSafe);
+          this.updateRenderMode();
+          break;
+        }
+        case "block_sync": {
+          if (frame.payload.session_id !== this.activeSessionId) break;
+          this.osc133Active = frame.payload.osc133_active;
+          this.warpBlocks?.applySync(frame.payload);
+          this.warpInput?.setContext(frame.payload.cwd, this.lastCtx.branch || undefined);
+          this.updateRenderMode();
+          break;
+        }
+        case "block_event": {
+          this.osc133Active = true;
+          this.warpBlocks?.applyEvent(frame.event);
+          if (frame.event.kind === "prompt_ready") {
+            this.warpInput?.setContext(frame.event.cwd, this.lastCtx.branch || undefined);
+          }
+          this.updateRenderMode();
           break;
         }
         case "session": {
@@ -1778,12 +1870,73 @@ class OtermApp {
     // made that heuristic false-positive on busy sessions).
     this.attachedSessionId = null;
     this.followingPane = false;
+    this.osc133Active = false;
+    this.ctxAltScreen = false;
+    this.ctxEchoEnabled = true;
+    this.warpBlocks?.reset();
+    this.updateRenderMode();
     this.view.setFollowingPane(false);
     const { cols, rows } = this.view.fitNow();
     const lastSeq = forceFullSnapshot
       ? 0n
       : (this.lastSeqBySession.get(this.activeSessionId) ?? 0n);
     this.ws.send(encodeAttach(this.activeSessionId, lastSeq, cols, rows));
+  }
+
+  private submitWarpCommand(cmd: string): void {
+    const trimmed = cmd.trim();
+    if (trimmed.length >= 2 && this.ws && this.ws.readyState === WebSocket.OPEN && this.activeSessionId) {
+      this.ws.send(encodeCmdRecord(trimmed));
+    }
+    if (cmd.includes("\n")) {
+      // Multi-line command/text: wrap in bracketed paste so bash/zsh/TUIs
+      // receive it atomically instead of executing every line separately.
+      const sanitized = cmd.replace(/\x1b\[20[01]~/g, "").replace(/\r?\n/g, "\r");
+      this.sendInput(`\x1b[200~${sanitized}\x1b[201~\r`);
+      return;
+    }
+    this.sendInput(cmd + "\r");
+  }
+
+  private updateRenderMode(): void {
+    const wantBlocks =
+      this.userRenderMode === "auto" &&
+      this.osc133Active &&
+      !this.ctxAltScreen &&
+      this.ctxEchoEnabled;
+    const next: "blocks" | "raw" = wantBlocks ? "blocks" : "raw";
+    const changed = next !== this.effectiveRenderMode;
+    this.effectiveRenderMode = next;
+
+    this.warpViewEl.classList.toggle("hidden", next !== "blocks");
+    this.terminalMountEl.classList.toggle("hidden", next === "blocks");
+    this.contextBarEl.classList.toggle("hidden", next === "blocks");
+    if (next === "blocks") {
+      this.stickyPill.classList.add("hidden");
+    }
+
+    this.btnRenderMode.classList.toggle("active", next === "blocks");
+    if (next === "blocks") {
+      this.btnRenderMode.textContent = "Blocks";
+      this.btnRenderMode.title = "Warp Block Mode active (click for Raw Terminal)";
+    } else if (this.userRenderMode === "auto" && this.osc133Active && (this.ctxAltScreen || !this.ctxEchoEnabled)) {
+      this.btnRenderMode.textContent = "TUI";
+      this.btnRenderMode.title = "Auto-switched to Raw Terminal for interactive TUI";
+    } else {
+      this.btnRenderMode.textContent = "Raw";
+      this.btnRenderMode.title = "Raw Terminal (click for Warp Block Mode)";
+    }
+
+    if (changed) {
+      if (next === "raw") {
+        window.requestAnimationFrame(() => {
+          this.view.fitNow();
+          this.view.focus();
+        });
+      } else {
+        this.warpBlocks?.scrollToBottom();
+      }
+    }
   }
 
   private sendInput(data: string): void {

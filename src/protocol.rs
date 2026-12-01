@@ -20,6 +20,8 @@ pub const OP_AUTH_LOCK: u8 = 0x15;
 pub const OP_ERROR: u8 = 0x16;
 pub const OP_COMPLETE_RES: u8 = 0x17;
 pub const OP_CONTEXT: u8 = 0x18;
+pub const OP_BLOCK_SYNC: u8 = 0x19;
+pub const OP_BLOCK_EVENT: u8 = 0x1A;
 
 pub const SNAPSHOT_FLAG_FULL_RESET: u8 = 0x01;
 

@@ -5,7 +5,7 @@ use crate::config::ServeArgs;
 use crate::protocol::{
     decode_client_frame, encode_json_frame, encode_output, encode_pong, encode_snapshot,
     AuthLockPayload, ClientFrame, ContextPayload, ErrorPayload, SessionInfo, OP_AUTH_LOCK,
-    OP_COMPLETE_RES, OP_CONTEXT, OP_ERROR, OP_SESSION,
+    OP_BLOCK_EVENT, OP_BLOCK_SYNC, OP_COMPLETE_RES, OP_CONTEXT, OP_ERROR, OP_SESSION,
 };
 use crate::ringbuf::ReplaySlice;
 use crate::session::{normalize_session_name, SessionManager, TerminalSession};
@@ -613,6 +613,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
 
     let mut attached: Option<ClientGuard> = None;
     let mut pty_rx: Option<broadcast::Receiver<crate::session::OutputChunk>> = None;
+    let mut block_rx: Option<broadcast::Receiver<crate::blocks::BlockEvent>> = None;
     let mut sent_seq: u64 = 0;
     let mut acked_seq: u64 = 0;
     let mut backpressure_paused = false;
@@ -733,6 +734,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                 // stale-width delta).
                                 let effective_last_seq = if resized { 0 } else { req.last_seq };
                                 let (rx, slice) = sess.subscribe_and_slice(effective_last_seq);
+                                let (brx, block_snap) = sess.subscribe_blocks();
                                 let guard = ClientGuard::new(Arc::clone(&sess));
 
                                 let info = sess.info();
@@ -740,6 +742,11 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                 if ws_tx.send(Message::Binary(info_frame)).await.is_err() {
                                     break;
                                 }
+                                let block_sync_frame = encode_json_frame(OP_BLOCK_SYNC, &block_snap);
+                                if ws_tx.send(Message::Binary(block_sync_frame)).await.is_err() {
+                                    break;
+                                }
+                                block_rx = Some(brx);
                                 if resized {
                                     let _ = state.session_events.send(info);
                                 }
@@ -995,6 +1002,30 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                 }
             }
 
+            // Priority 2.5: structured Warp-style Block events (OSC 133)
+            bev = recv_block_opt(&mut block_rx) => {
+                match bev {
+                    Ok(ev) => {
+                        let frame = encode_json_frame(OP_BLOCK_EVENT, &ev);
+                        if ws_tx.send(Message::Binary(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(guard) = &attached {
+                            let snap = guard.session.block_snapshot();
+                            let frame = encode_json_frame(OP_BLOCK_SYNC, &snap);
+                            if ws_tx.send(Message::Binary(frame)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        block_rx = None;
+                    }
+                }
+            }
+
             // Priority 3: Background autocomplete & context results
             Some(bg) = bg_rx.recv() => {
                 match bg {
@@ -1087,6 +1118,15 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
 async fn recv_pty_opt(
     rx: &mut Option<broadcast::Receiver<crate::session::OutputChunk>>,
 ) -> Result<crate::session::OutputChunk, broadcast::error::RecvError> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_block_opt(
+    rx: &mut Option<broadcast::Receiver<crate::blocks::BlockEvent>>,
+) -> Result<crate::blocks::BlockEvent, broadcast::error::RecvError> {
     match rx {
         Some(r) => r.recv().await,
         None => std::future::pending().await,
