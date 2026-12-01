@@ -1,0 +1,16 @@
+# Hub side: publish the hub's own oterm on its tailnet address.
+# socat, not a rebind: oterm keeps listening on loopback so a tailnet outage
+# cannot keep it from starting.
+[Unit]
+Description=oterm hub entry: tailnet ${HUB_TS}:18783 -> 127.0.0.1:8782
+After=network-online.target tailscaled.service oterm.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/socat -d TCP-LISTEN:18783,bind=${HUB_TS},fork,reuseaddr TCP:127.0.0.1:8782
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

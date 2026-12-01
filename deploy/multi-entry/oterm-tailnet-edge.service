@@ -1,0 +1,20 @@
+# Hub side: publish the edge's loopback oterm on the hub's tailnet address.
+# The edge needs no outbound tunnel and no tailscale — the hub dials it directly.
+[Unit]
+Description=oterm edge entry: tailnet ${HUB_TS}:18782 -> EDGE_HOST 127.0.0.1:8782
+After=network-online.target tailscaled.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Environment=HOME=/root
+ExecStart=/usr/bin/ssh -N -T -C -o Compression=yes \
+    -i /root/.ssh/id_ed25519_edge_relay -o BatchMode=yes -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=accept-new -o ControlMaster=no -o ControlPath=none \
+    -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    -o ConnectTimeout=10 -L ${HUB_TS}:18782:127.0.0.1:8782 EDGE_HOST
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
