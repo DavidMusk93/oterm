@@ -185,6 +185,8 @@ class OtermApp {
   private otpInput = document.getElementById("otp-input") as HTMLInputElement;
   private authForm = document.getElementById("auth-form") as HTMLFormElement;
   private otpSubmitting = false;
+  /** True once a real keystroke/paste touched the OTP field (autofill must not auto-submit). */
+  private otpUserTyped = false;
 
   private searchBar = document.getElementById("search-bar")!;
   private searchInput = document.getElementById("search-input") as HTMLInputElement;
@@ -522,7 +524,19 @@ class OtermApp {
     this.otpBoxes.addEventListener("click", () => {
       this.otpInput.focus();
     });
-    this.otpInput.addEventListener("focus", () => this.renderOtpSlots());
+    this.otpInput.addEventListener("focus", () => {
+      // A stale or autofilled value must never block typing: the field is
+      // maxlength=6, so a "full" value swallows every further keystroke.
+      if (this.otpInput.value.length >= 6) this.otpInput.select();
+      this.renderOtpSlots();
+    });
+    this.otpInput.addEventListener("keydown", (ev) => {
+      // Only genuine keystrokes may trigger the instant auto-login below.
+      // Browser/OS/password-manager autofill dispatches `input` with no
+      // keydown; auto-submitting those burned attempts with codes the user
+      // never typed and then left the field full (looks like a dead input).
+      if (ev.isTrusted) this.otpUserTyped = true;
+    });
     this.otpInput.addEventListener("blur", () => this.renderOtpSlots());
     this.otpInput.addEventListener("input", () => {
       const digits = this.otpInput.value.replace(/\D/g, "").slice(0, 6);
@@ -532,7 +546,7 @@ class OtermApp {
       this.otpBoxes.classList.remove("error", "shake");
       this.authError.classList.add("hidden");
       this.renderOtpSlots();
-      if (digits.length === 6 && !this.otpSubmitting) {
+      if (digits.length === 6 && !this.otpSubmitting && this.otpUserTyped) {
         this.submitOtp();
       }
     });
@@ -541,6 +555,7 @@ class OtermApp {
       const digits = text.replace(/\D/g, "").slice(0, 6);
       if (digits.length > 0) {
         e.preventDefault();
+        this.otpUserTyped = true;
         this.otpInput.value = digits;
         this.otpBoxes.classList.remove("error", "shake");
         this.authError.classList.add("hidden");
@@ -672,6 +687,7 @@ class OtermApp {
     this.otpInput.value = "";
     this.otpInput.disabled = false;
     this.otpSubmitting = false;
+    this.otpUserTyped = false;
     this.otpStatus.classList.add("hidden");
     this.renderOtpSlots();
     this.otpInput.focus();
@@ -720,6 +736,7 @@ class OtermApp {
 
       this.otpInput.value = "";
       this.otpSubmitting = false;
+      this.otpUserTyped = false;
       this.otpBoxes.classList.remove("verifying", "error", "shake");
       this.otpStatus.classList.add("hidden");
       this.renderOtpSlots();
@@ -837,6 +854,7 @@ class OtermApp {
     this.otpSubmitting = false;
     this.otpInput.disabled = false;
     this.otpInput.value = "";
+    this.otpUserTyped = false;
     this.renderOtpSlots();
     window.setTimeout(() => {
       this.otpInput.focus();
