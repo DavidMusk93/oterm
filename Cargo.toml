@@ -21,6 +21,7 @@ rand = "0.8"
 sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
 base32 = "0.5"
 bytes = "1"
 rust-embed = "8"

@@ -8,10 +8,11 @@ mod ringbuf;
 mod server;
 mod session;
 mod shell_init;
+mod upgrade;
 
 use anyhow::Result;
 use clap::Parser;
-use config::{Cli, Commands, OtpAction};
+use config::{Cli, Commands, OtpAction, UpgradeAction};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -74,6 +75,36 @@ async fn main() -> Result<()> {
                     anyhow::bail!("INVALID: TOTP code rejected");
                 }
             }
+        },
+        Commands::Upgrade(u) => match u.action {
+            UpgradeAction::Keygen { out } => {
+                let (secret_hex, public_hex) = upgrade::generate_keypair(&out)?;
+                println!("wrote {out}.key (0600) and {out}.pub");
+                println!("public key (set OTERM_UPDATE_PUBKEY on every target): {public_hex}");
+                println!("keep {out}.key off the targets; sign releases with `oterm upgrade sign`");
+                let _ = secret_hex;
+                Ok(())
+            }
+            UpgradeAction::Sign { key, input } => {
+                let sig = upgrade::sign_file(&key, &input)?;
+                println!("{sig}");
+                Ok(())
+            }
+            UpgradeAction::Pubkey { key } => {
+                println!("{}", upgrade::public_key_of(&key)?);
+                Ok(())
+            }
+            UpgradeAction::Apply {
+                staged,
+                target,
+                unit,
+            } => match upgrade::apply(&staged, &target, &unit) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    Ok(())
+                }
+                Err(e) => anyhow::bail!("{e}"),
+            },
         },
     }
 }

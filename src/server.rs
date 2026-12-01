@@ -45,13 +45,15 @@ pub struct AppState {
     pub hostname: String,
     /// TOTP account (issuer label), informational only.
     pub account: String,
+    /// Optional signed binary upgrade endpoint (disabled without a token).
+    pub upgrade: crate::upgrade::UpgradeConfig,
     /// Fan-out of session metadata changes (currently renames) so every open tab
     /// converges immediately instead of re-polling `/api/sessions`.
     pub session_events: broadcast::Sender<SessionInfo>,
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let inner = Router::new()
+    let mut inner = Router::new()
         .route("/", get(serve_index))
         .route("/api/health", get(health))
         .route("/api/meta", get(meta))
@@ -61,8 +63,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{id}", patch(rename_session).delete(delete_session))
-        .route("/ws", get(ws_handler))
+        .route("/ws", get(ws_handler));
+
+    // Mounted only when a token is configured: no token, no endpoint at all.
+    if state.upgrade.enabled() {
+        inner = inner
+            .route("/api/upgrade", post(crate::upgrade::push))
+            .route("/api/upgrade/status", get(crate::upgrade::status));
+    }
+
+    let inner = inner
         .route("/{*file}", get(serve_static))
+        .layer(axum::extract::DefaultBodyLimit::max(crate::upgrade::MAX_BYTES))
         .with_state(state.clone());
 
     if state.base_path.is_empty() {
@@ -106,6 +118,22 @@ pub async fn run_server(args: ServeArgs) -> anyhow::Result<()> {
     let account = crate::config::resolve_account(&args.account);
     info!("oterm backend label: {label} (host={hostname})");
     let (session_events, _) = broadcast::channel(64);
+    let upgrade = crate::upgrade::UpgradeConfig {
+        token: args.update_token.clone().filter(|t| !t.trim().is_empty()),
+        pubkey: crate::upgrade::UpgradeConfig::parse_pubkey(args.update_pubkey.as_deref())
+            .map_err(|e| anyhow::anyhow!(e))?,
+        dir: args.update_dir.clone(),
+        unit: args.update_unit.clone(),
+    };
+    if upgrade.enabled() {
+        info!(
+            "upgrade endpoint enabled (signature required: {}, dir={}, unit={})",
+            upgrade.pubkey.is_some(),
+            upgrade.dir.display(),
+            upgrade.unit
+        );
+    }
+
     let state = AppState {
         auth,
         sessions,
@@ -116,6 +144,7 @@ pub async fn run_server(args: ServeArgs) -> anyhow::Result<()> {
         hostname,
         account,
         session_events,
+        upgrade,
     };
 
     let app = build_router(state);

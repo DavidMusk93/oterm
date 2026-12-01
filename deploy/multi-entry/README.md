@@ -71,6 +71,60 @@ Cloudflare.
    restarts only the leg that failed. An ssh that is alive but no longer forwarding
    is invisible to `Restart=always`.
 
+## Signed push upgrades
+
+Upgrading N hosts one ssh+`install` at a time is where multi-entry deployments rot.
+Each instance can instead accept a signed binary over its own public path:
+
+```text
+GET  {base}/api/upgrade/status   -> running label/version/exe sha256 + what is staged
+POST {base}/api/upgrade          body = raw binary
+     X-Oterm-Update-Token: <token>        required (env OTERM_UPDATE_TOKEN)
+     X-Oterm-Signature:   <hex ed25519>   required when OTERM_UPDATE_PUBKEY is set
+```
+
+Both routes are **not mounted at all** unless `OTERM_UPDATE_TOKEN` is set. With a
+pubkey configured the server refuses anything that is not signed by the matching
+private key, which stays on the build host — a leaked token alone cannot install a
+binary on a public URL.
+
+Server side, in this order: token → size (1 MiB..96 MiB) → signature → stage under
+`OTERM_UPDATE_DIR` (default `/var/lib/oterm/upgrade`) → hand the swap to a detached
+transient unit (`systemd-run --unit=oterm-upgrade-<ts>`), so the restart cannot
+interrupt the swap and the HTTP reply can flush first. That unit runs
+`oterm upgrade apply`: it checks the staged binary with `--version`, keeps
+`oterm.bak-<ts>` (3 newest), atomically renames over the live binary and restarts
+`OTERM_UPDATE_UNIT`.
+
+Client side — `deploy/push-update.sh` signs with the build host's key and pushes one
+artifact:
+
+```bash
+export OTERM_UPDATE_TOKEN=$(cat ~/.config/oterm/update.token)
+export OTERM_UPDATE_KEY=~/.config/oterm/update.key      # never copy to targets
+export OTERM_BIN=./target/release/oterm                 # same release, used to sign
+
+deploy/push-update.sh https://${PUBLIC_HOST}/oterm-b ./oterm-musl   # glibc 2.28 host
+deploy/push-update.sh https://${PUBLIC_HOST}/oterm-a ./oterm-gnu
+```
+
+The script signs, POSTs, then polls `status` until `exe_sha256` equals the pushed
+file, so "pushed" and "actually running" cannot be confused — and a version string
+that never changes (a rebuild of the same tag) is still verifiable.
+
+First-time setup per host:
+
+```bash
+oterm upgrade keygen --out ~/.config/oterm/update   # once, on the build host
+# env for the unit:
+OTERM_UPDATE_TOKEN=$(openssl rand -hex 32)
+OTERM_UPDATE_PUBKEY=$(oterm upgrade pubkey --key ~/.config/oterm/update.key)
+```
+
+Rollback: the previous binary is at `/usr/local/bin/oterm.bak-<ts>`; copy it back and
+`systemctl restart oterm` (a broken *new* binary cannot be rolled back through the API,
+by design — keep host access for that).
+
 ## Verification
 
 ```bash

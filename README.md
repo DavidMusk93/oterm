@@ -82,6 +82,7 @@ rustup target add x86_64-unknown-linux-musl && cargo build --release --target x8
 oterm otp init   [--secret-path /etc/oterm/totp.secret] [--issuer oterm] [--account "$HOSTNAME"] [--force]
 oterm otp show   [--secret-path /etc/oterm/totp.secret]
 oterm otp verify <6-digit-code> [--secret-path /etc/oterm/totp.secret]
+oterm upgrade keygen|sign|pubkey|apply   # signed self-upgrade helpers
 oterm serve      [--bind 127.0.0.1:8782] [--base-path /oterm] [--auth-ttl 1800] [--ring-buffer-bytes 4194304] [--label sg_d]
 ```
 

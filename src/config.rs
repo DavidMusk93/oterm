@@ -18,6 +18,8 @@ pub enum Commands {
     Serve(ServeArgs),
     /// Manage server-side TOTP secret (bound strictly on server)
     Otp(OtpArgs),
+    /// Binary self-upgrade helpers (keygen / sign / apply)
+    Upgrade(UpgradeArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -83,6 +85,22 @@ pub struct ServeArgs {
     /// Human-readable backend label shown in the browser tab and UI (defaults to hostname)
     #[arg(long, env = "OTERM_LABEL")]
     pub label: Option<String>,
+
+    /// Secret token gating POST {base}/api/upgrade; unset disables the upgrade API
+    #[arg(long, env = "OTERM_UPDATE_TOKEN")]
+    pub update_token: Option<String>,
+
+    /// Ed25519 public key (hex, 32 bytes) every pushed binary must be signed with
+    #[arg(long, env = "OTERM_UPDATE_PUBKEY")]
+    pub update_pubkey: Option<String>,
+
+    /// Directory where pushed binaries are staged before the swap
+    #[arg(long, env = "OTERM_UPDATE_DIR", default_value = "/var/lib/oterm/upgrade")]
+    pub update_dir: PathBuf,
+
+    /// systemd unit restarted after the binary is replaced
+    #[arg(long, env = "OTERM_UPDATE_UNIT", default_value = "oterm")]
+    pub update_unit: String,
 }
 
 impl ServeArgs {
@@ -195,4 +213,40 @@ pub fn resolve_account(account: &str) -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "oterm".to_string())
+}
+
+#[derive(Args, Debug)]
+pub struct UpgradeArgs {
+    #[command(subcommand)]
+    pub action: UpgradeAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum UpgradeAction {
+    /// Generate an ed25519 update keypair (writes <out>.key and <out>.pub)
+    Keygen {
+        #[arg(long, default_value = "oterm-update")]
+        out: String,
+    },
+    /// Sign a release binary: prints the hex signature for X-Oterm-Signature
+    Sign {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long = "in")]
+        input: PathBuf,
+    },
+    /// Install a staged binary and restart the unit (used by the API, detached)
+    Apply {
+        #[arg(long)]
+        staged: PathBuf,
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long, default_value = "oterm")]
+        unit: String,
+    },
+    /// Verify that a key file matches a public key (sanity check before deploying)
+    Pubkey {
+        #[arg(long)]
+        key: PathBuf,
+    },
 }
