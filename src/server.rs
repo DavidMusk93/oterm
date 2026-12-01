@@ -710,13 +710,15 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
 
                                 // Detach previous if switching tabs on same socket
                                 drop(attached.take());
-                                // The pane grid belongs to the SESSION, not to the
-                                // viewer: tmux reflow on a width change is lossy
-                                // (it drops or duplicates wrapped lines), so a
-                                // client may only adopt the existing grid. An
-                                // explicit RESIZE (user action) is the single way
-                                // to change it.
-                                let _ = (&req.cols, &req.rows, &req.last_seq);
+                                // When no other client is currently watching this session,
+                                // adopt this viewer's readable viewport immediately (e.g.
+                                // switching from desktop to phone) so mobile never gets
+                                // stuck with a 200-col desktop grid. When another client IS
+                                // attached, preserve the session's current grid to avoid
+                                // reflow fighting.
+                                if sess.client_count() == 0 && req.cols >= 2 && req.rows >= 1 {
+                                    let _ = sess.resize(req.cols, req.rows);
+                                }
                                 // Push cwd/fg-process/alt-screen state immediately instead of
                                 // waiting up to 2s: the client gates predictive local echo and
                                 // the context bar on this frame.

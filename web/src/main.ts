@@ -1097,22 +1097,43 @@ class OtermApp {
     const cur = this.view.gridSize();
     const cols = info.cols ?? cur.cols;
     const rows = info.rows ?? cur.rows;
-    // Always lock onto the session's authoritative grid once attached, even if
-    // it happens to match our initial viewport — otherwise a later window resize
-    // or mobile keyboard toggle would re-wrap locally instead of scaling font.
-    this.followingPane = true;
-    this.view.setFollowingPane(true);
-    this.lastGridCols = cols;
-    this.lastSentSize = `${cols}x${rows}`;
-    this.sizeBadge.textContent = `${cols}×${rows}`;
-    if (cols === cur.cols && rows === cur.rows) return;
+    const soleViewer = (info.clients ?? 1) <= 1;
+
+    if (cols === cur.cols && rows === cur.rows) {
+      this.followingPane = true;
+      this.view.setFollowingPane(true);
+      this.lastGridCols = cols;
+      this.lastSentSize = `${cols}x${rows}`;
+      this.sizeBadge.textContent = `${cols}×${rows}`;
+      return;
+    }
+
+    // If we are the sole viewer, claim our own readable viewport instead of
+    // shrinking to a stale desktop/other-device grid.
+    if (soleViewer) {
+      this.fitSessionToScreen();
+      return;
+    }
+
     const colsChanged = cols !== cur.cols;
     if (colsChanged) this.bufferTrusted = false;
+    this.lastGridCols = cols;
     // The grid is about to change: predicted glyphs were positioned for the old
     // layout, they can only show up as duplicates now.
     this.localEcho?.clear();
     this.autocomplete?.clear();
-    this.view.fitGridToViewport(cols, rows);
+    this.followingPane = true;
+    this.view.setFollowingPane(true);
+
+    const readable = this.view.fitGridToViewport(cols, rows);
+    if (!readable) {
+      // Fitting a wide desktop grid onto a phone would shrink font below 10px
+      // (unreadable ants + horizontal overflow). Claim a readable grid for this
+      // device; wider viewers will adopt it cleanly at their normal font size.
+      this.fitSessionToScreen();
+      return;
+    }
+
     // Remember the pane's size as "already negotiated"
     this.lastSentSize = `${this.view.term.cols}x${this.view.term.rows}`;
     if (colsChanged) {

@@ -489,6 +489,10 @@ impl TerminalSession {
         self.clients.fetch_sub(1, Ordering::SeqCst);
     }
 
+    pub fn client_count(&self) -> usize {
+        self.clients.load(Ordering::SeqCst)
+    }
+
     /// Return cached shell context if fresh (within CONTEXT_CACHE_TTL), otherwise probe live.
     /// Avoids spawning a `tmux display-message` subprocess on every autocomplete keystroke.
     pub fn inspect_context_cached(&self) -> SessionContext {

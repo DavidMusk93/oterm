@@ -208,7 +208,7 @@ export class OtermView {
   private pendingReset: { data: Uint8Array; endSeq: bigint } | null = null;
   /// The font size the user chose; adopting a pane grid may shrink below it but
   /// never grows past it (see fitGridToViewport).
-  private readonly preferredFontSize: number;
+  private preferredFontSize: number;
   /// While true the grid belongs to the pane (another device / the smallest
   /// attached viewer): fit only the font, never re-negotiate cols/rows.
   private followingGrid = false;
@@ -218,7 +218,16 @@ export class OtermView {
     this.container = container;
     this.callbacks = callbacks;
 
-    const savedFont = Number(localStorage.getItem("oterm_font_size") || "14");
+    const rawSavedFont = Number(localStorage.getItem("oterm_font_size") || "14");
+    // Recover cleanly if a previous build corrupted oterm_font_size to < 10px
+    const savedFont = Number.isFinite(rawSavedFont) && rawSavedFont >= 10 ? rawSavedFont : 14;
+    if (rawSavedFont < 10) {
+      try {
+        localStorage.setItem("oterm_font_size", "14");
+      } catch {
+        // ignore
+      }
+    }
     this.preferredFontSize = Math.min(24, Math.max(10, savedFont));
     const savedTheme = localStorage.getItem("oterm_theme") || "tokyo";
 
@@ -579,17 +588,19 @@ export class OtermView {
    * Renders the session's authoritative grid (`cols` x `rows`) instead of our own
    * viewport-derived grid, scaling the font so the whole grid fits.
    *
-   * Why: a session has exactly ONE geometry (the pane's). Bytes are authored for
-   * that geometry, so a client that lays them out in a different width re-wraps
-   * them — which is how half a Chinese character, duplicated rows and stray
-   * spaces used to appear when a phone and a desktop were attached at once.
+   * Returns `false` (and restores `preferredFontSize`) when fitting `cols` x `rows`
+   * into this viewport would shrink the font below a readable 10px minimum (e.g.
+   * cramming a 200-col desktop pane onto a 390px phone screen), so the caller can
+   * claim a readable grid for this device instead of showing microscopic text.
    */
-  public fitGridToViewport(cols: number, rows: number): void {
+  public fitGridToViewport(cols: number, rows: number): boolean {
+    const MIN_READABLE_FONT = 10;
     const term = this.term;
     const box = this.container.getBoundingClientRect();
-    if (box.width < 24 || box.height < 24 || cols < 2 || rows < 1) return;
+    if (box.width < 24 || box.height < 24 || cols < 2 || rows < 1) return true;
     this.adoptingGrid = true;
-    let fontSize = term.options.fontSize ?? 14;
+    let fontSize = this.preferredFontSize;
+    let readable = true;
     try {
       for (let i = 0; i < 5; i++) {
         term.options.fontSize = fontSize;
@@ -601,15 +612,29 @@ export class OtermView {
         if (term.cols === cols && term.rows === rows) break;
         const ratio = Math.min(term.cols / cols, term.rows / rows);
         if (!Number.isFinite(ratio) || ratio <= 0) break;
-        const next = Math.max(6, Math.min(32, fontSize * ratio));
-        if (Math.abs(next - fontSize) < 0.3) break;
+        const next = Math.min(32, fontSize * ratio);
+        if (next < MIN_READABLE_FONT) {
+          readable = false;
+          break;
+        }
+        if (Math.abs(next - fontSize) < 0.3) {
+          fontSize = next;
+          break;
+        }
         fontSize = next;
       }
-      // Never upscale past the user's preferred size: growing the font to fill a
-      // wide viewport would shrink the row count, and since the row count feeds
-      // back into the (smallest-wins) pane geometry that would shrink the session
-      // for every other viewer too.
-      const capped = Math.min(fontSize, this.preferredFontSize);
+      if (!readable) {
+        // Restore user's readable font size; caller will negotiate a readable grid.
+        term.options.fontSize = this.preferredFontSize;
+        try {
+          this.fitAddon.fit();
+        } catch {
+          // ignore
+        }
+        return false;
+      }
+      // Never upscale past the user's preferred size.
+      const capped = Math.max(MIN_READABLE_FONT, Math.min(fontSize, this.preferredFontSize));
       term.options.fontSize = Math.round(capped * 10) / 10;
       term.resize(cols, rows);
     } finally {
@@ -617,12 +642,10 @@ export class OtermView {
     }
     this.lastCols = term.cols;
     this.lastRows = term.rows;
-    try {
-      localStorage.setItem("oterm_font_size", String(Math.round(term.options.fontSize ?? 14)));
-    } catch {
-      // ignore quota/private mode
-    }
+    // IMPORTANT: Never overwrite localStorage.oterm_font_size during temporary
+    // grid adoption; only explicit user font adjustments should persist.
     this.callbacks.onLayoutChanged?.();
+    return true;
   }
 
   /** Called when this client starts/stops owning the session geometry. */
@@ -661,6 +684,10 @@ export class OtermView {
       // the pane's cols/rows untouched.
       this.fitGridToViewport(this.term.cols, this.term.rows);
       return { cols: this.term.cols, rows: this.term.rows };
+    }
+    // When fitting natively for this viewport, always use the user's readable preferred font size.
+    if (this.term.options.fontSize !== this.preferredFontSize) {
+      this.term.options.fontSize = this.preferredFontSize;
     }
     try {
       this.fitAddon.fit();
@@ -704,6 +731,7 @@ export class OtermView {
 
   public setFontSize(size: number): void {
     const clamped = Math.min(24, Math.max(10, size));
+    this.preferredFontSize = clamped;
     this.term.options.fontSize = clamped;
     localStorage.setItem("oterm_font_size", String(clamped));
     this.fitNow();
