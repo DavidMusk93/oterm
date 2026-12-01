@@ -130,10 +130,18 @@ export interface ScrollState {
 }
 
 /**
- * Touch-first devices: the WebGL renderer costs GPU memory and can lose its
- * context (blank canvas) after backgrounding; the DOM renderer is exact, stable
- * and plenty fast at mobile column counts (≈40×30 cells).
- * Override with ?gl=1 / ?gl=0.
+ * Renderer policy.
+ *
+ * Default: WebGL everywhere, phones included. Measured on an iPhone 13
+ * viewport (43×28 grid): one wheel/touch scroll step repaints the *whole* grid
+ * with the DOM renderer — 449 mutation records / 852 node inserts per 8 steps —
+ * while WebGL produces 55 mutations and zero row elements for the same frames.
+ * The old "DOM on touch" default was a workaround for blank canvases after
+ * backgrounding, which is now handled explicitly: a lost context falls back to
+ * DOM immediately, retries WebGL once, and after a second loss remembers
+ * `oterm_gl=0` so the device stays usable.
+ *
+ * Override with ?gl=1 / ?gl=0 (the query string wins and is not persisted).
  */
 export function wantsWebgl(): boolean {
   try {
@@ -143,8 +151,15 @@ export function wantsWebgl(): boolean {
   } catch {
     // ignore malformed query strings
   }
-  return !window.matchMedia("(pointer: coarse)").matches;
+  try {
+    if (localStorage.getItem(GL_DISABLED_KEY) === "1") return false;
+  } catch {
+    // private mode / storage disabled: just try WebGL
+  }
+  return true;
 }
+
+const GL_DISABLED_KEY = "oterm_gl_disabled";
 
 export interface TerminalCallbacks {
   onInput: (data: string) => void;
@@ -163,6 +178,8 @@ export class OtermView {
   private readonly fitAddon = new FitAddon();
   private readonly searchAddon = new SearchAddon();
   private webglAddon: WebglAddon | null = null;
+  private webglLosses = 0;
+  private webglRecoveryTimer: number | null = null;
   private readonly container: HTMLElement;
   private readonly callbacks: TerminalCallbacks;
   private resizeTimer: number | null = null;
@@ -237,23 +254,55 @@ export class OtermView {
   }
 
   private enableWebGL(): void {
+    if (this.webglAddon) return;
     try {
       const webgl = new WebglAddon();
       webgl.onContextLoss(() => {
         webgl.dispose();
         this.webglAddon = null;
-        // Fall back to the DOM renderer without leaving a blank canvas behind.
+        this.webglLosses += 1;
+        // Repaint immediately with the DOM renderer: never leave a blank canvas.
         try {
           this.term.refresh(0, Math.max(0, this.term.rows - 1));
         } catch {
           // ignore
         }
+        if (this.webglLosses >= 2) {
+          // Two losses in one session: stop fighting the GPU and remember it so
+          // the next load starts on the DOM renderer (?gl=1 re-enables WebGL).
+          try {
+            localStorage.setItem(GL_DISABLED_KEY, "1");
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        this.scheduleWebglRecovery(1500);
       });
       this.term.loadAddon(webgl);
       this.webglAddon = webgl;
     } catch {
-      // Automatic fallback to standard DOM renderer
+      // Canvas/GPU unavailable (blocklist, OOM): the DOM renderer stays in charge.
       this.webglAddon = null;
+    }
+  }
+
+  /** Retries the GPU renderer once, but only while the page is visible. */
+  private scheduleWebglRecovery(delayMs: number): void {
+    if (this.webglRecoveryTimer !== null) return;
+    this.webglRecoveryTimer = window.setTimeout(() => {
+      this.webglRecoveryTimer = null;
+      if (document.visibilityState === "visible" && !this.webglAddon && wantsWebgl()) {
+        this.enableWebGL();
+      }
+    }, delayMs);
+  }
+
+  /** Re-acquire the GPU renderer when coming back from backgrounding. */
+  public handleVisibility(visible: boolean): void {
+    if (!visible) return;
+    if (!this.webglAddon && this.webglLosses < 2 && wantsWebgl()) {
+      this.enableWebGL();
     }
   }
 

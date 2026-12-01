@@ -253,6 +253,9 @@ class OtermApp {
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         ensureConnected();
+        // WebGL contexts can be dropped while backgrounded: re-acquire and
+        // repaint instead of leaving a blank or DOM-rendered grid behind.
+        this.view?.handleVisibility(true);
       } else {
         // Never leave the last keystroke sitting in the batch buffer.
         this.flushInput();
