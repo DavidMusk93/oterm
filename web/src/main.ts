@@ -39,6 +39,9 @@ const ACTIVE_SESSION_STORAGE_KEY = "oterm_active_session";
 const RENAME_MAX_CHARS = 48;
 /// Backoff for transient rename failures (network blip / 5xx), i.e. 3 attempts.
 const RENAME_RETRY_DELAYS_MS = [250, 750];
+/// A verify attempt must never leave the OTP screen unusable: on a WAN/tunnel a
+/// request can hang, and the same TOTP code cannot be retried (replay guard).
+const OTP_VERIFY_TIMEOUT_MS = 15_000;
 /// Debounce for writing the rendered screen to the device cache. Serializing is
 /// cheap but not free, and a busy session would otherwise serialize constantly.
 const CACHE_SAVE_DEBOUNCE_MS = 800;
@@ -676,31 +679,79 @@ class OtermApp {
     this.otpBoxes.classList.remove("error", "shake");
     this.otpBoxes.classList.add("verifying");
     this.otpStatus.classList.remove("hidden");
-    this.otpInput.disabled = true;
+    // Never disable the field: on a slow link the old code disabled it for the
+    // duration of a request that could hang indefinitely, and a disabled (hidden)
+    // input cannot be focused by tapping the boxes either — the screen became dead
+    // and the only escape was a reload. `otpSubmitting` already prevents double
+    // submissions.
     this.renderOtpSlots();
 
+    const ctrl = new AbortController();
+    const timeout = window.setTimeout(() => ctrl.abort(), OTP_VERIFY_TIMEOUT_MS);
     try {
       const resp = await fetch("./api/auth/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code }),
+        signal: ctrl.signal,
       });
-      const data = await resp.json();
+      const data = (await resp.json().catch(() => ({}))) as {
+        message?: string;
+        auth_ttl_max?: number;
+        retry_after_secs?: number;
+      };
       if (!resp.ok) {
-        this.triggerOtpError(data.message || "Invalid OTP code");
+        if (resp.status === 429 && data.retry_after_secs) {
+          this.triggerOtpError(
+            `Too many attempts. Try again in ${Math.ceil(data.retry_after_secs)}s.`
+          );
+        } else {
+          this.triggerOtpError(data.message || "Invalid OTP code");
+        }
         return;
       }
 
       this.otpInput.value = "";
-      this.otpInput.disabled = false;
       this.otpSubmitting = false;
       this.otpBoxes.classList.remove("verifying", "error", "shake");
       this.otpStatus.classList.add("hidden");
       this.renderOtpSlots();
-      this.onAuthenticated(data.auth_ttl_max);
+      void this.onAuthenticated(data.auth_ttl_max);
     } catch {
-      this.triggerOtpError("Network error verifying OTP.");
+      // Timeout or network error. The server may have accepted the code while the
+      // response was lost (Cloudflare/tunnel), and a TOTP code is single-use: asking
+      // the user to "try again" with the same digits is rejected by the replay
+      // guard and looks like "OTP never works". Re-check the cookie first.
+      const unlocked = await this.recheckAuthAfterVerifyFailure();
+      if (!unlocked) {
+        this.triggerOtpError(
+          "Verification timed out. Wait for a fresh code and try again."
+        );
+      }
+    } finally {
+      window.clearTimeout(timeout);
     }
+  }
+
+  /** After a failed verify request: did the cookie actually get issued anyway? */
+  private async recheckAuthAfterVerifyFailure(): Promise<boolean> {
+    try {
+      const r = await fetch("./api/auth/status", { cache: "no-store" });
+      if (!r.ok) return false;
+      const d = (await r.json()) as { authenticated?: boolean; auth_ttl_max?: number };
+      if (d.authenticated) {
+        this.otpInput.value = "";
+        this.otpSubmitting = false;
+        this.otpBoxes.classList.remove("verifying", "error", "shake");
+        this.otpStatus.classList.add("hidden");
+        this.renderOtpSlots();
+        void this.onAuthenticated(d.auth_ttl_max);
+        return true;
+      }
+    } catch {
+      // still offline: fall through to the normal error path
+    }
+    return false;
   }
 
   private async onAuthenticated(ttlMax?: number): Promise<void> {
