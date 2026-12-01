@@ -200,11 +200,22 @@ class OtermApp {
     this.view = new OtermView(mount, {
       onInput: (data) => this.sendInput(data),
       onResize: (cols, rows) => {
-        // Automatic local fits NEVER send OP_RESIZE: tmux's reflow on a width
-        // change is lossy (it drops or duplicates wrapped lines), so the grid
-        // belongs to the session and only an explicit user click on the size
-        // badge (`fitSessionToScreen`) may change it.
         this.sizeBadge.textContent = `${cols}×${rows}`;
+        // Only the active, visible foreground tab may resize the session
+        // (prevents backgrounded tabs from fighting the active device).
+        if (
+          !this.activeSessionId ||
+          this.attachedSessionId !== this.activeSessionId ||
+          document.visibilityState !== "visible"
+        ) {
+          return;
+        }
+        const size = `${cols}x${rows}`;
+        if (size === this.lastSentSize) return;
+        this.lastSentSize = size;
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(encodeResize(cols, rows));
+        }
       },
       onAck: (endSeq, byteCount) => {
         if (this.activeSessionId) {
@@ -307,13 +318,21 @@ class OtermApp {
       }
     };
     window.addEventListener("online", ensureConnected);
-    window.addEventListener("focus", ensureConnected);
+    window.addEventListener("focus", () => {
+      ensureConnected();
+      if (this.authenticated && this.followingPane) {
+        this.fitSessionToScreen();
+      }
+    });
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         ensureConnected();
         // WebGL contexts can be dropped while backgrounded: re-acquire and
         // repaint instead of leaving a blank or DOM-rendered grid behind.
         this.view?.handleVisibility(true);
+        if (this.authenticated && this.followingPane) {
+          this.fitSessionToScreen();
+        }
       } else {
         // Never leave the last keystroke sitting in the batch buffer, and take a
         // cache snapshot while the page is still allowed to do work.
@@ -1097,69 +1116,45 @@ class OtermApp {
     const cur = this.view.gridSize();
     const cols = info.cols ?? cur.cols;
     const rows = info.rows ?? cur.rows;
-    const soleViewer = (info.clients ?? 1) <= 1;
+    this.lastGridCols = cols;
+    this.lastSentSize = `${cols}x${rows}`;
+    this.sizeBadge.textContent = `${cols}×${rows}`;
 
     if (cols === cur.cols && rows === cur.rows) {
-      this.followingPane = true;
-      this.view.setFollowingPane(true);
-      this.lastGridCols = cols;
-      this.lastSentSize = `${cols}x${rows}`;
-      this.sizeBadge.textContent = `${cols}×${rows}`;
+      // We own this grid cleanly at our own readable font size.
+      this.followingPane = false;
+      this.view.setFollowingPane(false);
       return;
     }
 
-    // If we are the sole viewer, claim our own readable viewport instead of
-    // shrinking to a stale desktop/other-device grid.
-    if (soleViewer) {
-      this.fitSessionToScreen();
-      return;
-    }
-
+    // Another active client resized the session: adopt its grid passively at
+    // our own readable font size (never crushing font). As soon as the user
+    // focuses or interacts with this tab, `fitSessionToScreen()` reclaims our
+    // native viewport cleanly.
     const colsChanged = cols !== cur.cols;
     if (colsChanged) this.bufferTrusted = false;
-    this.lastGridCols = cols;
-    // The grid is about to change: predicted glyphs were positioned for the old
-    // layout, they can only show up as duplicates now.
     this.localEcho?.clear();
     this.autocomplete?.clear();
     this.followingPane = true;
     this.view.setFollowingPane(true);
-
-    const readable = this.view.fitGridToViewport(cols, rows);
-    if (!readable) {
-      // Fitting a wide desktop grid onto a phone would shrink font below 10px
-      // (unreadable ants + horizontal overflow). Claim a readable grid for this
-      // device; wider viewers will adopt it cleanly at their normal font size.
-      this.fitSessionToScreen();
-      return;
-    }
-
-    // Remember the pane's size as "already negotiated"
-    this.lastSentSize = `${this.view.term.cols}x${this.view.term.rows}`;
+    this.view.adoptGrid(cols, rows);
     if (colsChanged) {
-      // Local reflow cannot be trusted: resync from the server screen, using the
-      // *adopted* grid so this does not read as a new ownership claim.
       this.attachGrid(cols, rows, 0n);
     }
     this.sizeBadge.textContent = `${this.view.term.cols}×${this.view.term.rows}`;
   }
 
   /**
-   * Explicit "fit this session to my screen". This is the ONLY path that changes
-   * the session grid: automatic fits never do, because tmux's resize reflow is
-   * lossy (wrapped lines get dropped or duplicated) and would corrupt the screen
-   * for every other viewer too.
+   * Claims this device's readable viewport as the active session grid
+   * (`window-size latest` model). Called on explicit click, window focus, or
+   * user input when another device previously resized the session.
    */
   private fitSessionToScreen(): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.activeSessionId) return;
-    const prev = this.view.gridSize();
+    this.followingPane = false;
     this.view.setFollowingPane(false);
-    const { cols, rows } = this.view.fitNow();
-    this.view.setFollowingPane(true);
-    if (cols !== prev.cols || rows !== prev.rows) {
-      this.lastSentSize = `${cols}x${rows}`;
-      this.ws.send(encodeResize(cols, rows));
-    }
+    // `fitNow()` emits `onResize`, which sends `OP_RESIZE` when dimensions change.
+    this.view.fitNow();
   }
 
   /**
@@ -1764,6 +1759,8 @@ class OtermApp {
     // No client-side epoch heuristic is needed (and a stale `sessions[].end_seq`
     // made that heuristic false-positive on busy sessions).
     this.attachedSessionId = null;
+    this.followingPane = false;
+    this.view.setFollowingPane(false);
     const { cols, rows } = this.view.fitNow();
     const lastSeq = forceFullSnapshot
       ? 0n
@@ -1773,6 +1770,9 @@ class OtermApp {
 
   private sendInput(data: string): void {
     if (!this.authenticated) return;
+    if (this.followingPane && document.visibilityState === "visible") {
+      this.fitSessionToScreen();
+    }
     // Optimistic paint first: the glyph must appear now, not after the WAN RTT.
     this.localEcho?.onUserInput(data);
     this.autocomplete?.onUserInput();

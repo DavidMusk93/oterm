@@ -710,26 +710,38 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
 
                                 // Detach previous if switching tabs on same socket
                                 drop(attached.take());
-                                // When no other client is currently watching this session,
-                                // adopt this viewer's readable viewport immediately (e.g.
-                                // switching from desktop to phone) so mobile never gets
-                                // stuck with a 200-col desktop grid. When another client IS
-                                // attached, preserve the session's current grid to avoid
-                                // reflow fighting.
-                                if sess.client_count() == 0 && req.cols >= 2 && req.rows >= 1 {
-                                    let _ = sess.resize(req.cols, req.rows);
-                                }
+                                // First-principles `window-size latest` model (same as tmux):
+                                // the newly-attaching active viewer sets the session's grid
+                                // synchronously so the snapshot captured right below is
+                                // guaranteed to be wrapped for the client's exact viewport.
+                                let resized = if req.cols >= 2 && req.rows >= 1 {
+                                    let sess_r = Arc::clone(&sess);
+                                    tokio::task::spawn_blocking(move || {
+                                        sess_r.resize(req.cols, req.rows).unwrap_or(false)
+                                    })
+                                    .await
+                                    .unwrap_or(false)
+                                } else {
+                                    false
+                                };
                                 // Push cwd/fg-process/alt-screen state immediately instead of
                                 // waiting up to 2s: the client gates predictive local echo and
                                 // the context bar on this frame.
                                 ctx_tick.reset();
-                                let (rx, slice) = sess.subscribe_and_slice(req.last_seq);
+                                // If the grid width/height changed, always send a fresh
+                                // collapsed snapshot authored for the new grid (never a
+                                // stale-width delta).
+                                let effective_last_seq = if resized { 0 } else { req.last_seq };
+                                let (rx, slice) = sess.subscribe_and_slice(effective_last_seq);
                                 let guard = ClientGuard::new(Arc::clone(&sess));
 
                                 let info = sess.info();
                                 let info_frame = encode_json_frame(OP_SESSION, &info);
                                 if ws_tx.send(Message::Binary(info_frame)).await.is_err() {
                                     break;
+                                }
+                                if resized {
+                                    let _ = state.session_events.send(info);
                                 }
 
                                 match slice {
@@ -800,14 +812,12 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                             }
                             Ok(ClientFrame::Resize { cols, rows }) => {
                                 if let Some(guard) = &attached {
-                                    let changed =
-                                        guard.session.resize(cols, rows).unwrap_or(false);
-                                    // Geometry is session-wide (the smallest attached grid
-                                    // wins), so the reply is the authoritative answer even
-                                    // when nothing changed: a client that asked for a bigger
-                                    // grid must learn the pane did not follow it, otherwise
-                                    // it keeps rendering a layout the bytes were not
-                                    // authored for.
+                                    let sess_r = Arc::clone(&guard.session);
+                                    let changed = tokio::task::spawn_blocking(move || {
+                                        sess_r.resize(cols, rows).unwrap_or(false)
+                                    })
+                                    .await
+                                    .unwrap_or(false);
                                     let info = guard.session.info();
                                     let frame = encode_json_frame(OP_SESSION, &info);
                                     if ws_tx.send(Message::Binary(frame)).await.is_err() {

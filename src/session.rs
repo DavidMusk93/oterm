@@ -434,8 +434,12 @@ impl TerminalSession {
     }
 
     /// Resizes the pane. Returns `true` when the grid actually changed, so the
-    /// caller can broadcast the new geometry to every other client (one geometry
-    /// per session is what keeps clients from re-wrapping each other's bytes).
+    /// caller can broadcast the new geometry to every other client.
+    ///
+    /// For tmux-backed sessions we also invoke `tmux resize-window` synchronously
+    /// after updating the PTY winsize so any immediate `capture-pane` snapshot
+    /// is guaranteed to be laid out at the new `(cols, rows)` instead of racing
+    /// with async SIGWINCH delivery.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<bool> {
         let cols = cols.clamp(2, 1000);
         let rows = rows.clamp(1, 500);
@@ -446,15 +450,32 @@ impl TerminalSession {
             }
             *size = (cols, rows);
         }
-        let master = self.master.lock().unwrap();
-        master
-            .resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| anyhow!("PTY resize failed: {e}"))?;
+        {
+            let master = self.master.lock().unwrap();
+            master
+                .resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| anyhow!("PTY resize failed: {e}"))?;
+        }
+        if let (Some(sock), Some(tname)) = (&self.tmux_socket, &self.tmux_session) {
+            let _ = tmux_command()
+                .args([
+                    "-L",
+                    sock,
+                    "resize-window",
+                    "-t",
+                    tname,
+                    "-x",
+                    &cols.to_string(),
+                    "-y",
+                    &rows.to_string(),
+                ])
+                .status();
+        }
         Ok(true)
     }
 

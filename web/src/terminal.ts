@@ -219,9 +219,9 @@ export class OtermView {
     this.callbacks = callbacks;
 
     const rawSavedFont = Number(localStorage.getItem("oterm_font_size") || "14");
-    // Recover cleanly if a previous build corrupted oterm_font_size to < 10px
-    const savedFont = Number.isFinite(rawSavedFont) && rawSavedFont >= 10 ? rawSavedFont : 14;
-    if (rawSavedFont < 10) {
+    // Recover cleanly if an earlier build corrupted oterm_font_size to < 12px
+    const savedFont = Number.isFinite(rawSavedFont) && rawSavedFont >= 12 ? rawSavedFont : 14;
+    if (rawSavedFont < 12) {
       try {
         localStorage.setItem("oterm_font_size", "14");
       } catch {
@@ -585,70 +585,32 @@ export class OtermView {
   }
 
   /**
-   * Renders the session's authoritative grid (`cols` x `rows`) instead of our own
-   * viewport-derived grid, scaling the font so the whole grid fits.
+   * Adopts another active viewer's grid (`cols` x `rows`) while strictly
+   * preserving the human's readable `preferredFontSize`.
    *
-   * Returns `false` (and restores `preferredFontSize`) when fitting `cols` x `rows`
-   * into this viewport would shrink the font below a readable 10px minimum (e.g.
-   * cramming a 200-col desktop pane onto a 390px phone screen), so the caller can
-   * claim a readable grid for this device instead of showing microscopic text.
+   * First-principles rule: font size belongs to the human + device, NEVER to
+   * another device's column count. We never crush the font to 6px to cram a
+   * desktop grid onto a phone.
    */
-  public fitGridToViewport(cols: number, rows: number): boolean {
-    const MIN_READABLE_FONT = 10;
-    const term = this.term;
-    const box = this.container.getBoundingClientRect();
-    if (box.width < 24 || box.height < 24 || cols < 2 || rows < 1) return true;
+  public adoptGrid(cols: number, rows: number): void {
+    if (cols < 2 || rows < 1) return;
     this.adoptingGrid = true;
-    let fontSize = this.preferredFontSize;
-    let readable = true;
     try {
-      for (let i = 0; i < 5; i++) {
-        term.options.fontSize = fontSize;
-        try {
-          this.fitAddon.fit();
-        } catch {
-          // container hidden during a transition; the final resize() still applies
-        }
-        if (term.cols === cols && term.rows === rows) break;
-        const ratio = Math.min(term.cols / cols, term.rows / rows);
-        if (!Number.isFinite(ratio) || ratio <= 0) break;
-        const next = Math.min(32, fontSize * ratio);
-        if (next < MIN_READABLE_FONT) {
-          readable = false;
-          break;
-        }
-        if (Math.abs(next - fontSize) < 0.3) {
-          fontSize = next;
-          break;
-        }
-        fontSize = next;
+      if (this.term.options.fontSize !== this.preferredFontSize) {
+        this.term.options.fontSize = this.preferredFontSize;
       }
-      if (!readable) {
-        // Restore user's readable font size; caller will negotiate a readable grid.
-        term.options.fontSize = this.preferredFontSize;
-        try {
-          this.fitAddon.fit();
-        } catch {
-          // ignore
-        }
-        return false;
+      if (this.term.cols !== cols || this.term.rows !== rows) {
+        this.term.resize(cols, rows);
       }
-      // Never upscale past the user's preferred size.
-      const capped = Math.max(MIN_READABLE_FONT, Math.min(fontSize, this.preferredFontSize));
-      term.options.fontSize = Math.round(capped * 10) / 10;
-      term.resize(cols, rows);
     } finally {
       this.adoptingGrid = false;
     }
-    this.lastCols = term.cols;
-    this.lastRows = term.rows;
-    // IMPORTANT: Never overwrite localStorage.oterm_font_size during temporary
-    // grid adoption; only explicit user font adjustments should persist.
+    this.lastCols = this.term.cols;
+    this.lastRows = this.term.rows;
     this.callbacks.onLayoutChanged?.();
-    return true;
   }
 
-  /** Called when this client starts/stops owning the session geometry. */
+  /** Called when this client starts/stops following another active viewer's grid. */
   public setFollowingPane(following: boolean): void {
     this.followingGrid = following;
   }
@@ -674,18 +636,9 @@ export class OtermView {
     if (rect.width < 24 || rect.height < 24) {
       return { cols: this.term.cols, rows: this.term.rows };
     }
-    // While following the pane's geometry we are *not* the size owner: a fit here
-    // would immediately re-wrap the screen and fight the other client.
-    if (this.adoptingGrid) {
+    if (this.adoptingGrid || this.followingGrid) {
       return { cols: this.term.cols, rows: this.term.rows };
     }
-    if (this.followingGrid) {
-      // Still adapt the font to the viewport (rotation, window resize), but keep
-      // the pane's cols/rows untouched.
-      this.fitGridToViewport(this.term.cols, this.term.rows);
-      return { cols: this.term.cols, rows: this.term.rows };
-    }
-    // When fitting natively for this viewport, always use the user's readable preferred font size.
     if (this.term.options.fontSize !== this.preferredFontSize) {
       this.term.options.fontSize = this.preferredFontSize;
     }
