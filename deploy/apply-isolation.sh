@@ -19,12 +19,31 @@ install -m 0644 "$REPO/deploy/tmux-extended-keys.conf"      /etc/oterm/tmux-exte
 install -m 0755 "$REPO/deploy/oterm-tmux-has-extended-keys" /usr/local/bin/oterm-tmux-has-extended-keys
 install -m 0644 "$REPO/deploy/oterm-tmux@.service"          /etc/systemd/system/oterm-tmux@.service
 
-# 1. Protect the *current* server before anything else: it is still in
-#    oterm.service's cgroup on hosts that never had KillMode=process.
-if ! grep -q '^KillMode=process$' /etc/systemd/system/oterm.service; then
-  say "patching oterm.service: KillMode=process"
-  cp -a /etc/systemd/system/oterm.service "/etc/systemd/system/oterm.service.bak.$(date +%s)"
-  printf '\n# Session safety: never signal the tmux server cgroup on restart.\nKillMode=process\n' >> /etc/systemd/system/oterm.service
+# 1. Protect the *current* server before anything else: it may still be in
+#    oterm.service's cgroup, where systemd's default KillMode=control-group would
+#    SIGTERM it (and every session) on restart. KillMode must live in [Service];
+#    an earlier version of this script appended it after [Install], where systemd
+#    ignores it ("Unknown key 'KillMode' in section [Install]") — clean that up.
+unit=/etc/systemd/system/oterm.service
+cp -a "$unit" "$unit.bak.$(date +%s)"
+tmp=$(mktemp)
+awk '
+  /^KillMode=/ { next }                       # drop any misplaced/existing line
+  /^\[Service\]$/ && !added {
+    print
+    print "# Session safety: only oterm is signalled on restart, never the tmux"
+    print "# server cgroup (see deploy/README.md)."
+    print "KillMode=process"
+    added = 1
+    next
+  }
+  { print }
+' "$unit" > "$tmp"
+if cmp -s "$tmp" "$unit"; then
+  rm -f "$tmp"
+else
+  say "patching oterm.service: KillMode=process in [Service]"
+  mv "$tmp" "$unit"
 fi
 install -m 0644 "$REPO/deploy/oterm.service" /etc/systemd/system/oterm.service.example
 systemctl daemon-reload
