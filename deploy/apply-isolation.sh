@@ -32,17 +32,24 @@ systemctl daemon-reload
 # 2. Create the owning unit (start-server on a live socket is a no-op).
 systemctl enable --now "$UNIT"
 
-# 3. Adopt the running server into that unit's cgroup (no restart involved).
+# 3. Best-effort: adopt the running server into that unit's cgroup. This is NOT
+#    what keeps sessions alive across upgrades (KillMode=process does); it only
+#    keeps the server out of oterm.service's cgroup. It is skipped when the
+#    target cgroup does not exist, which is the normal case for a oneshot unit.
 pid=$(tmux -L "$SOCK" display-message -p '#{pid}' 2>/dev/null || true)
 if [ -n "${pid:-}" ]; then
-  cg=$(tr '\0' '\n' < "/proc/$pid/cgroup" | sed -n 's/^0:://p' | head -1)
+  cg=$(tr '\0' '\n' < "/proc/$pid/cgroup" | sed -n 's/^[0-9]*:name=systemd://p' | head -1)
+  [ -n "$cg" ] || cg=$(tr '\0' '\n' < "/proc/$pid/cgroup" | sed -n 's/^0:://p' | head -1)
+  target="/sys/fs/cgroup/system.slice/$UNIT"
   if [ "$cg" = "/system.slice/$UNIT" ]; then
     say "server pid $pid already in $UNIT"
-  else
+  elif [ -d "$target" ]; then
     say "moving server pid $pid from '$cg' to $UNIT"
-    echo "$pid" > "/sys/fs/cgroup/system.slice/$UNIT/cgroup.procs" \
-      && say "adopted (KillMode=process on oterm.service remains the fallback)" \
-      || say "WARNING: cgroup move refused; sessions are still protected by KillMode=process"
+    echo "$pid" > "$target/cgroup.procs" \
+      && say "adopted" \
+      || say "cgroup move refused; KillMode=process still protects the sessions"
+  else
+    say "server pid $pid stays in '$cg' (no cgroup for $UNIT yet); KillMode=process protects it"
   fi
   # 4. Apply the project config to the live server and drop the per-session
   #    overrides the old oterm pinned (they would shadow the new defaults).

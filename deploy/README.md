@@ -21,11 +21,19 @@ AFTER
     └── oterm serve ...
           └── tmux attach-session (client, disposable)
 
-  system.slice/oterm-tmux@<socket>.service ← KillMode=process, oneshot+RemainAfterExit
-    └── tmux -L <socket> -f /etc/oterm/tmux.conf (server)  ← sessions live here
+  tmux server (own cgroup on a cold start via oterm-tmux@<socket>.service,
+  otherwise an orphaned login scope — both survive `systemctl restart oterm`)
 
-  restart/upgrade oterm  ──►  server cgroup untouched  ──►  sessions survive
+  restart/upgrade oterm  ──►  the server is never signalled  ──►  sessions survive
 ```
+
+The guarantee comes from `KillMode=process` on `oterm.service` plus the rule that
+oterm never runs `kill-server`: systemd signals only oterm, so the tmux server
+keeps running whichever cgroup it happens to sit in. `oterm-tmux@` exists to
+cold-start a server with the project config and to keep future servers out of
+oterm's cgroup; moving an *already running* server between cgroups is not
+possible without restarting it, so the script treats it as best-effort and says
+so.
 
 Configuration is **project-level**: one file (`deploy/oterm.tmux.conf` →
 `/etc/oterm/tmux.conf`) owns status bar, history, mouse/scroll, terminal
@@ -65,10 +73,10 @@ systemctl show oterm -p KillMode          # must print KillMode=process
 # 2. Create the owning unit (start-server on a live socket is a no-op).
 systemctl enable --now oterm-tmux@$socket.service
 
-# 3. Adopt the running server into that unit's cgroup (root, no process restart).
-pid=$(pgrep -f "tmux -L $socket new-session" | head -1)
-echo "$pid" > /sys/fs/cgroup/system.slice/oterm-tmux@$socket.service/cgroup.procs
-cat /proc/$pid/cgroup                     # must show oterm-tmux@<socket>.service
+# 3. Best-effort cgroup adoption (skipped when the unit's cgroup does not exist,
+#    which is the normal case for a oneshot unit). Not required for safety.
+pid=$(tmux -L $socket display-message -p '#{pid}')
+cat /proc/$pid/cgroup                     # record where the server lives
 
 # 4. Apply the project config to the *live* server and drop the options the old
 #    oterm had pinned per session (they would shadow the new server defaults).
@@ -83,12 +91,12 @@ done
 Verify (do this on every deploy):
 
 ```bash
-before=$(pgrep -f "tmux -L $socket new-session" | head -1)
+before=$(tmux -L $socket display-message -p '#{pid}')
 sessions_before=$(tmux -L $socket list-sessions -F '#{session_name}:#{@oterm_name}' | sort)
 systemctl restart oterm
 sleep 2
 tmux -L $socket list-sessions -F '#{session_name}:#{@oterm_name}' | sort | diff - <(echo "$sessions_before")
-[ "$(pgrep -f "tmux -L $socket new-session" | head -1)" = "$before" ] && echo "server PID unchanged"
+[ "$(tmux -L $socket display-message -p '#{pid}')" = "$before" ] && echo "server PID unchanged"
 journalctl -u oterm -n 20 --no-pager | grep -E "recovered|attached PTY"
 ```
 
