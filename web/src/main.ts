@@ -881,6 +881,7 @@ class OtermApp {
     this.reconnectAttempt = 0;
     this.view.focus();
     void this.loadBackendMeta();
+    this.mobile.hydrateFromServer();
 
     // Fast path: if we already know activeSessionId (e.g. unlocking from idle lock),
     // open WS immediately in parallel with refreshing session list to halve resume latency!

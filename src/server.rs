@@ -2,6 +2,7 @@ use crate::assets::WebAssets;
 use crate::auth::{AuthError, AuthManager, COOKIE_NAME};
 use crate::complete::{CompletionEngine, CompletionResponse};
 use crate::config::ServeArgs;
+use crate::metrics::MobileKeyMetrics;
 use crate::protocol::{
     decode_client_frame, encode_json_frame, encode_output, encode_pong, encode_snapshot,
     AuthLockPayload, ClientFrame, ContextPayload, ErrorPayload, SessionInfo, OP_AUTH_LOCK,
@@ -37,6 +38,7 @@ pub struct AppState {
     pub auth: Arc<AuthManager>,
     pub sessions: Arc<SessionManager>,
     pub completer: Arc<CompletionEngine>,
+    pub mobile_metrics: Arc<MobileKeyMetrics>,
     pub base_path: String,
     pub secure_cookie: bool,
     /// Display label (tab title / UI chip) so several instances are distinguishable.
@@ -63,6 +65,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{id}", patch(rename_session).delete(delete_session))
+        .route(
+            "/api/metrics/mobile-keys",
+            get(get_mobile_key_metrics).post(post_mobile_key_metrics),
+        )
         .route("/ws", get(ws_handler));
 
     // Mounted only when a token is configured: no token, no endpoint at all.
@@ -111,6 +117,7 @@ pub async fn run_server(args: ServeArgs) -> anyhow::Result<()> {
         Some(args.tmux_config.clone()),
     ));
     let completer = Arc::new(CompletionEngine::new());
+    let mobile_metrics = Arc::new(MobileKeyMetrics::load_default());
 
     let base_path = args.normalized_base_path();
     let label = crate::config::resolve_label(&args.label);
@@ -138,6 +145,7 @@ pub async fn run_server(args: ServeArgs) -> anyhow::Result<()> {
         auth,
         sessions,
         completer,
+        mobile_metrics,
         base_path: base_path.clone(),
         secure_cookie: args.secure_cookie,
         label,
@@ -205,6 +213,46 @@ async fn meta(State(state): State<AppState>, jar: CookieJar) -> Response {
         version: env!("CARGO_PKG_VERSION"),
     })
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct MobileKeyMetricsPost {
+    taps: std::collections::HashMap<String, u32>,
+}
+
+async fn get_mobile_key_metrics(State(state): State<AppState>, jar: CookieJar) -> Response {
+    let unlocked = jar
+        .get(COOKIE_NAME)
+        .and_then(|c| state.auth.validate(c.value()))
+        .is_some();
+    if !unlocked {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "auth_required" })),
+        )
+            .into_response();
+    }
+    Json(state.mobile_metrics.snapshot()).into_response()
+}
+
+async fn post_mobile_key_metrics(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(req): Json<MobileKeyMetricsPost>,
+) -> Response {
+    let unlocked = jar
+        .get(COOKIE_NAME)
+        .and_then(|c| state.auth.validate(c.value()))
+        .is_some();
+    if !unlocked {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "auth_required" })),
+        )
+            .into_response();
+    }
+    let total_taps = state.mobile_metrics.record_taps(&req.taps);
+    Json(serde_json::json!({ "ok": true, "total_taps": total_taps })).into_response()
 }
 
 async fn serve_index() -> Response {

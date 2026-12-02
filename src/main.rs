@@ -3,6 +3,7 @@ mod auth;
 mod blocks;
 mod complete;
 mod config;
+mod metrics;
 mod protocol;
 mod ringbuf;
 mod server;

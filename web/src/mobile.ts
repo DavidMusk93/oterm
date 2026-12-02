@@ -3,6 +3,59 @@
 export interface MobileController {
   transformInput: (data: string) => string;
   toggleBar: () => void;
+  /** Hydrates shortcut metrics from the server after authentication. */
+  hydrateFromServer: () => void;
+}
+
+interface KeyStat {
+  count: number;
+  score: number;
+  lastUsedMs: number;
+}
+
+interface MobileKeyMetricsStore {
+  version: 1;
+  totalTaps: number;
+  updatedAtMs: number;
+  keys: Record<string, KeyStat>;
+}
+
+const METRICS_STORAGE_KEY = "oterm_mobile_key_metrics_v1";
+const HALF_LIFE_MS = 7 * 24 * 3600 * 1000;
+const REORDER_IDLE_MS = 3000;
+const METRICS_FLUSH_MS = 4000;
+
+function decayScore(score: number, lastUsedMs: number, now: number): number {
+  if (score <= 0 || now <= lastUsedMs) return Math.max(0, score);
+  return score * Math.pow(0.5, (now - lastUsedMs) / HALF_LIFE_MS);
+}
+
+function loadLocalMetrics(): MobileKeyMetricsStore {
+  try {
+    const raw = localStorage.getItem(METRICS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<MobileKeyMetricsStore>;
+      if (parsed && typeof parsed === "object" && parsed.keys && typeof parsed.keys === "object") {
+        return {
+          version: 1,
+          totalTaps: Number(parsed.totalTaps) || 0,
+          updatedAtMs: Number(parsed.updatedAtMs) || 0,
+          keys: parsed.keys,
+        };
+      }
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+  return { version: 1, totalTaps: 0, updatedAtMs: 0, keys: {} };
+}
+
+function saveLocalMetrics(store: MobileKeyMetricsStore): void {
+  try {
+    localStorage.setItem(METRICS_STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // ignore quota errors
+  }
 }
 
 export interface MobileSupportCallbacks {
@@ -107,6 +160,135 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
     return data;
   };
 
+  // Dynamic usage-based shortcut ordering + persistent metrics
+  const defaultOrder = new Map<string, number>();
+  const allButtons = Array.from(bar.querySelectorAll<HTMLButtonElement>("button[data-key-id]"));
+  allButtons.forEach((b, idx) => {
+    const id = b.dataset.keyId;
+    if (id) defaultOrder.set(id, idx);
+  });
+
+  const metrics = loadLocalMetrics();
+  const pendingTaps: Record<string, number> = {};
+  let reorderTimer: number | null = null;
+  let flushTimer: number | null = null;
+  let hydrated = false;
+
+  const applyDynamicOrder = () => {
+    const now = Date.now();
+    const buttons = Array.from(bar.querySelectorAll<HTMLButtonElement>("button[data-key-id]"));
+    buttons.sort((a, b) => {
+      const idA = a.dataset.keyId || "";
+      const idB = b.dataset.keyId || "";
+      const stA = metrics.keys[idA];
+      const stB = metrics.keys[idB];
+      const scoreA = stA ? decayScore(stA.score, stA.lastUsedMs, now) : 0;
+      const scoreB = stB ? decayScore(stB.score, stB.lastUsedMs, now) : 0;
+      if (Math.abs(scoreB - scoreA) > 0.001) return scoreB - scoreA;
+      return (defaultOrder.get(idA) ?? 999) - (defaultOrder.get(idB) ?? 999);
+    });
+    // Only mutate DOM if order actually changed
+    const current = Array.from(bar.children);
+    let changed = current.length !== buttons.length;
+    if (!changed) {
+      for (let i = 0; i < buttons.length; i++) {
+        if (current[i] !== buttons[i]) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (changed) {
+      const frag = document.createDocumentFragment();
+      for (const b of buttons) frag.appendChild(b);
+      bar.appendChild(frag);
+    }
+  };
+
+  const flushMetricsToServer = (useKeepalive = false) => {
+    if (flushTimer !== null) {
+      window.clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    const keys = Object.keys(pendingTaps);
+    if (keys.length === 0) return;
+    const payload = { taps: { ...pendingTaps } };
+    for (const k of keys) delete pendingTaps[k];
+
+    fetch("./api/metrics/mobile-keys", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: useKeepalive,
+    }).catch(() => {
+      // Best-effort telemetry; localStorage already holds the authoritative copy
+    });
+  };
+
+  const recordKeyTap = (keyId: string | undefined) => {
+    if (!keyId) return;
+    const now = Date.now();
+    const prev = metrics.keys[keyId];
+    const decayed = prev ? decayScore(prev.score, prev.lastUsedMs, now) : 0;
+    metrics.keys[keyId] = {
+      count: (prev?.count ?? 0) + 1,
+      score: Math.round((decayed + 1) * 1000) / 1000,
+      lastUsedMs: now,
+    };
+    metrics.totalTaps += 1;
+    metrics.updatedAtMs = now;
+    saveLocalMetrics(metrics);
+
+    pendingTaps[keyId] = (pendingTaps[keyId] ?? 0) + 1;
+    if (flushTimer === null) {
+      flushTimer = window.setTimeout(() => flushMetricsToServer(false), METRICS_FLUSH_MS);
+    }
+    // Debounce reorder so buttons NEVER jump under the user's thumb mid-sequence
+    if (reorderTimer !== null) window.clearTimeout(reorderTimer);
+    reorderTimer = window.setTimeout(() => {
+      reorderTimer = null;
+      applyDynamicOrder();
+    }, REORDER_IDLE_MS);
+  };
+
+  const hydrateFromServer = () => {
+    if (hydrated) return;
+    hydrated = true;
+    fetch("./api/metrics/mobile-keys", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { keys?: Record<string, { count: number; score: number; last_used_ms: number }>; total_taps?: number } | null) => {
+        if (!data || !data.keys) return;
+        let merged = false;
+        for (const [k, remote] of Object.entries(data.keys)) {
+          const local = metrics.keys[k];
+          if (!local || remote.count > local.count) {
+            metrics.keys[k] = {
+              count: remote.count,
+              score: remote.score,
+              lastUsedMs: remote.last_used_ms,
+            };
+            merged = true;
+          }
+        }
+        if (merged) {
+          metrics.totalTaps = Math.max(metrics.totalTaps, data.total_taps ?? 0);
+          saveLocalMetrics(metrics);
+          applyDynamicOrder();
+        }
+      })
+      .catch(() => {});
+  };
+
+  applyDynamicOrder();
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      flushMetricsToServer(true);
+    } else {
+      applyDynamicOrder();
+    }
+  });
+  window.addEventListener("pagehide", () => flushMetricsToServer(true));
+
   bar.addEventListener("pointerdown", (e) => {
     // Prevent losing focus from terminal textarea on tap
     e.preventDefault();
@@ -115,6 +297,7 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
   bar.addEventListener("click", (e) => {
     const btn = (e.target as HTMLElement).closest("button");
     if (!btn) return;
+    recordKeyTap(btn.dataset.keyId);
 
     if (btn === ctrlBtn) {
       stickyCtrl = !stickyCtrl;
@@ -178,6 +361,7 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
       bar.classList.toggle("hidden");
       onViewportResize();
     },
+    hydrateFromServer,
   };
 }
 
