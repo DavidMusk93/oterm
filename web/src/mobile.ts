@@ -67,7 +67,6 @@ export interface MobileSupportCallbacks {
   onFontAdjust?: (delta: number) => void;
   onInsertText?: (text: string) => boolean;
   onHistoryNav?: (dir: -1 | 1) => boolean;
-  onToggleKeyboard?: () => boolean;
 }
 
 export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController {
@@ -78,10 +77,10 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
     onFontAdjust,
     onInsertText,
     onHistoryNav,
-    onToggleKeyboard,
   } = cbs;
   const bar = document.getElementById("mobile-bar")!;
-  const kbdBtn = document.getElementById("btn-mobile-kbd");
+  const topbarRight = document.querySelector<HTMLElement>(".topbar-right");
+  const topKbdBtn = document.getElementById("btn-mobile-bar");
   const ctrlBtn = document.getElementById("mod-ctrl")!;
   const altBtn = document.getElementById("mod-alt")!;
   const pasteBtn = document.getElementById("btn-mobile-paste")!;
@@ -123,8 +122,10 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
     if (h === lastH && w === lastW) return;
     lastH = h;
     lastW = w;
+    // Update CSS viewport height smoothly; ResizeObserver on #terminal-mount
+    // handles the debounced terminal fit once the keyboard animation settles,
+    // avoiding duplicate mid-animation resize thrashing.
     document.documentElement.style.setProperty("--app-height", `${h}px`);
-    onViewportResize();
   };
   const syncViewport = () => {
     if (syncRaf !== null) return;
@@ -172,13 +173,24 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
     return data;
   };
 
-  // Dynamic usage-based shortcut ordering + persistent metrics
+  // Dynamic usage-based shortcut ordering (bottom bar: frequent on left;
+  // top-right bar: frequent on right for thumb reach) + persistent metrics.
   const defaultOrder = new Map<string, number>();
   const allButtons = Array.from(bar.querySelectorAll<HTMLButtonElement>("button[data-key-id]"));
   allButtons.forEach((b, idx) => {
     const id = b.dataset.keyId;
     if (id) defaultOrder.set(id, idx);
   });
+
+  const topbarDefaultOrder = new Map<string, number>();
+  if (topbarRight) {
+    Array.from(topbarRight.querySelectorAll<HTMLButtonElement>("button[data-topbar-id]")).forEach(
+      (b, idx) => {
+        const id = b.dataset.topbarId;
+        if (id) topbarDefaultOrder.set(id, idx);
+      }
+    );
+  }
 
   const metrics = loadLocalMetrics();
   const pendingTaps: Record<string, number> = {};
@@ -188,6 +200,7 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
 
   const applyDynamicOrder = () => {
     const now = Date.now();
+    // 1. Bottom shortcut bar: highest frecency on the LEFT
     const buttons = Array.from(bar.querySelectorAll<HTMLButtonElement>("button[data-key-id]"));
     buttons.sort((a, b) => {
       const idA = a.dataset.keyId || "";
@@ -199,7 +212,6 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
       if (Math.abs(scoreB - scoreA) > 0.001) return scoreB - scoreA;
       return (defaultOrder.get(idA) ?? 999) - (defaultOrder.get(idB) ?? 999);
     });
-    // Only mutate DOM if order actually changed
     const current = Array.from(bar.children);
     let changed = current.length !== buttons.length;
     if (!changed) {
@@ -214,6 +226,26 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
       const frag = document.createDocumentFragment();
       for (const b of buttons) frag.appendChild(b);
       bar.appendChild(frag);
+    }
+
+    // 2. Top-right action bar: highest frecency on the RIGHT (ascending left->right)
+    if (topbarRight) {
+      const tbButtons = Array.from(
+        topbarRight.querySelectorAll<HTMLButtonElement>("button[data-topbar-id]")
+      );
+      tbButtons.sort((a, b) => {
+        const idA = a.dataset.topbarId || "";
+        const idB = b.dataset.topbarId || "";
+        const stA = metrics.keys[idA];
+        const stB = metrics.keys[idB];
+        const scoreA = stA ? decayScore(stA.score, stA.lastUsedMs, now) : 0;
+        const scoreB = stB ? decayScore(stB.score, stB.lastUsedMs, now) : 0;
+        if (Math.abs(scoreA - scoreB) > 0.001) return scoreA - scoreB;
+        return (topbarDefaultOrder.get(idA) ?? 999) - (topbarDefaultOrder.get(idB) ?? 999);
+      });
+      const frag = document.createDocumentFragment();
+      for (const b of tbButtons) frag.appendChild(b);
+      topbarRight.appendChild(frag);
     }
   };
 
@@ -292,6 +324,14 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
   };
 
   applyDynamicOrder();
+  if (topbarRight) {
+    topbarRight.addEventListener("click", (e) => {
+      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-topbar-id]");
+      if (btn?.dataset.topbarId) {
+        recordKeyTap(btn.dataset.topbarId);
+      }
+    });
+  }
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       flushMetricsToServer(true);
@@ -309,11 +349,6 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
   bar.addEventListener("click", (e) => {
     const btn = (e.target as HTMLElement).closest("button");
     if (!btn) return;
-    if (btn === kbdBtn) {
-      const open = onToggleKeyboard?.() ?? false;
-      kbdBtn?.classList.toggle("active", open);
-      return;
-    }
     recordKeyTap(btn.dataset.keyId);
 
     if (btn === ctrlBtn) {
@@ -380,7 +415,7 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
     },
     hydrateFromServer,
     setKeyboardActive: (open: boolean) => {
-      kbdBtn?.classList.toggle("active", open);
+      topKbdBtn?.classList.toggle("active", open);
     },
   };
 }

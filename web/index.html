@@ -7,7 +7,7 @@
   <title>oterm</title>
   <link rel="icon" type="image/svg+xml" href="./logo.svg?v=4" />
   <link rel="stylesheet" href="./xterm.css" />
-  <link rel="stylesheet" href="./styles.css?v=10" />
+  <link rel="stylesheet" href="./styles.css?v=11" />
 </head>
 <body>
   <div id="app">
@@ -31,10 +31,7 @@
       </div>
 
       <div class="topbar-right">
-        <button id="btn-render-mode" class="mode-pill" title="Toggle Warp Blocks / Raw Terminal">Blocks</button>
         <span id="size-badge" class="badge hide-sm">80×24</span>
-        <button id="btn-select-copy" class="icon-btn" title="Select &amp; Copy terminal text">⧉</button>
-        <button id="btn-search" class="icon-btn" title="Search scrollback (Ctrl+Shift+F)">⌕</button>
         <button id="btn-font-dec" class="icon-btn hide-sm" title="Decrease font (Ctrl+-)">A-</button>
         <button id="btn-font-inc" class="icon-btn hide-sm" title="Increase font (Ctrl++)">A+</button>
         <select id="theme-select" class="theme-select hide-sm" title="Terminal theme">
@@ -44,14 +41,17 @@
           <option value="gruvbox">Gruvbox</option>
           <option value="light">Solarized Light</option>
         </select>
-        <button id="btn-ac-toggle" class="icon-btn active" title="Toggle smart autocomplete (→ ghost / Tab accept)">✦</button>
-        <button id="btn-mobile-bar" class="icon-btn" title="Toggle touch key bar" aria-label="Toggle touch key bar">
+        <button id="btn-render-mode" class="mode-pill" data-topbar-id="tb_mode" title="Toggle Warp Blocks / Raw Terminal">Blocks</button>
+        <button id="btn-select-copy" class="icon-btn" data-topbar-id="tb_copy" title="Select &amp; Copy terminal text">⧉</button>
+        <button id="btn-search" class="icon-btn" data-topbar-id="tb_search" title="Search scrollback (Ctrl+Shift+F)">⌕</button>
+        <button id="btn-ac-toggle" class="icon-btn active" data-topbar-id="tb_ac" title="Toggle smart autocomplete (→ ghost / Tab accept)">✦</button>
+        <button id="btn-mobile-bar" class="icon-btn" data-topbar-id="tb_kbd" title="Show / Hide keyboard" aria-label="Show or hide keyboard">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
             <rect x="2.5" y="6" width="19" height="12" rx="2.4" />
             <path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M6 13.5h.01M18 13.5h.01M9 13.5h6" stroke-linecap="round" />
           </svg>
         </button>
-        <button id="btn-lock" class="lock-btn" title="Lock terminal now (sessions keep running in background; auto-locks when idle)">
+        <button id="btn-lock" class="lock-btn" data-topbar-id="tb_lock" title="Lock terminal now (sessions keep running in background; auto-locks when idle)">
           <span class="lock-icon">🔒</span>
           <span>Lock</span>
         </button>
@@ -128,7 +128,6 @@
     </footer>
 
     <div id="mobile-bar" class="mobile-bar">
-      <button id="btn-mobile-kbd" class="mobile-key-kbd" type="button" title="Show / Hide keyboard" aria-label="Show or hide keyboard">⌨</button>
       <button id="btn-mobile-ctrlc" class="mobile-key-danger" data-key-id="ctrl_c" data-seq="\x03" title="Interrupt (Ctrl+C)">^C</button>
       <button data-key-id="tab" data-key="Tab">Tab</button>
       <button data-key-id="esc" data-key="Escape">Esc</button>
@@ -251,6 +250,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=13"></script>
+  <script type="module" src="./app.js?v=14"></script>
 </body>
 </html>

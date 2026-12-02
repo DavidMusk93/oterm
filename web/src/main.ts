@@ -244,22 +244,6 @@ class OtermApp {
         }
         return false;
       },
-      onToggleKeyboard: () => {
-        if (this.effectiveRenderMode === "blocks") {
-          const inp = document.getElementById("warp-input") as HTMLTextAreaElement | null;
-          if (!inp) return false;
-          if (document.activeElement === inp) {
-            inp.blur();
-            return false;
-          }
-          inp.focus();
-          return true;
-        }
-        if (this.followingPane && document.visibilityState === "visible") {
-          this.fitSessionToScreen();
-        }
-        return this.view.toggleMobileKeyboard();
-      },
     });
 
     const mount = document.getElementById("terminal-mount")!;
@@ -494,8 +478,36 @@ class OtermApp {
       this.updateRenderMode();
     });
 
-    // Mobile bar toggle
-    document.getElementById("btn-mobile-bar")!.addEventListener("click", () => {
+    // Top-right keyboard button:
+    // - Mobile/touch: directly summons/dismisses the soft keyboard (read/write separation).
+    // - Desktop: toggles the touch shortcut bar.
+    const topKbdBtn = document.getElementById("btn-mobile-bar")!;
+    topKbdBtn.addEventListener("pointerdown", (e) => {
+      if (window.matchMedia("(pointer: coarse)").matches) {
+        e.preventDefault();
+      }
+    });
+    topKbdBtn.addEventListener("click", () => {
+      if (window.matchMedia("(pointer: coarse)").matches) {
+        if (this.effectiveRenderMode === "blocks") {
+          const inp = document.getElementById("warp-input") as HTMLTextAreaElement | null;
+          if (!inp) return;
+          if (document.activeElement === inp) {
+            inp.blur();
+            this.mobile.setKeyboardActive(false);
+          } else {
+            inp.focus();
+            this.mobile.setKeyboardActive(true);
+          }
+          return;
+        }
+        if (this.followingPane && document.visibilityState === "visible") {
+          this.fitSessionToScreen();
+        }
+        const open = this.view.toggleMobileKeyboard();
+        this.mobile.setKeyboardActive(open);
+        return;
+      }
       this.mobile.toggleBar();
       this.view.focus();
     });

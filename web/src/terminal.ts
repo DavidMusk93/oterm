@@ -730,10 +730,14 @@ export class OtermView {
     if (this.resizeTimer !== null) {
       window.clearTimeout(this.resizeTimer);
     }
+    // Mobile soft-keyboard animations fire visualViewport/ResizeObserver
+    // 10-20 times over ~280ms. Wait for the animation to settle before running
+    // fitAddon.fit() + OP_RESIZE so the PTY/tmux only reflows ONCE cleanly.
+    const delayMs = this.coarsePointer ? 320 : 60;
     this.resizeTimer = window.setTimeout(() => {
       this.resizeTimer = null;
       this.fitNow();
-    }, 60);
+    }, delayMs);
   }
 
   public fitNow(): { cols: number; rows: number } {
