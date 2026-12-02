@@ -69,10 +69,17 @@ export class WarpInputBar {
     this.textarea.focus();
   }
 
-  public setDraft(text: string): void {
+  public getDraft(): string {
+    return this.textarea.value;
+  }
+
+  public setDraft(text: string, shouldFocus = true): void {
     this.textarea.value = text;
+    this.historyIdx = -1;
     this.autoResize();
-    this.textarea.focus();
+    if (shouldFocus) {
+      this.textarea.focus();
+    }
   }
 
   public insertText(text: string): void {

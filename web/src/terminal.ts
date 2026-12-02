@@ -198,6 +198,9 @@ export class OtermView {
   private writeQueue: Array<{ data: Uint8Array; endSeq: bigint; totalBytes: number; isLast: boolean }> = [];
   private adoptingGrid = false;
   private inFlightWrites = 0;
+  /// Monotonic epoch bumped on every session switch so callbacks from an
+  /// outgoing session's in-flight `term.write()` never fire for the new tab.
+  private sessionEpoch = 0;
   /// Highest byte offset already applied to the buffer. A chunk that ends at or
   /// before it is a duplicate (dropped); one that *overlaps* it means our resume
   /// offset disagreed with the server, so the screen is resynced instead.
@@ -438,16 +441,39 @@ export class OtermView {
   }
 
   /**
+   * Resets all session-scoped parser/queue state before switching to another
+   * tab so queued slices, callbacks, or higher `appliedSeq` from the outgoing
+   * session can never bleed into or suppress output for the incoming session.
+   */
+  public resetForSession(initialSeq = 0n): void {
+    this.sessionEpoch += 1;
+    this.writeQueue.length = 0;
+    this.pendingReset = null;
+    this.inFlightWrites = 0;
+    this.appliedSeq = initialSeq;
+    this.lastAtBottom = null;
+    this.lastLinesAbove = -1;
+    try {
+      this.term.reset();
+    } catch {
+      // ignore
+    }
+    this.emitScrollState();
+  }
+
+  /**
    * Paints a cached **server snapshot** (the exact bytes the server sends for a
    * full reset) and restores the reading position. Because it is server-authored
    * and stored with its own `end_seq`, resuming with a delta from that offset is
    * exact by construction.
    */
-  public restoreSnapshot(data: Uint8Array, scrollBack = 0): void {
+  public restoreSnapshot(data: Uint8Array, scrollBack = 0, seq = 0n): void {
+    this.resetForSession(seq);
     if (!data || data.length === 0) return;
+    const epoch = this.sessionEpoch;
     try {
-      this.term.reset();
       this.term.write(data, () => {
+        if (epoch !== this.sessionEpoch) return;
         if (scrollBack <= 0) return;
         const buf = this.term.buffer.active;
         this.term.scrollToLine(Math.max(0, buf.baseY - scrollBack));
@@ -515,9 +541,11 @@ export class OtermView {
     // Fast path for interactive typing / small chunks: zero-delay direct write
     if (this.writeQueue.length === 0 && data.length <= SLICE_SIZE) {
       const len = data.length;
+      const epoch = this.sessionEpoch;
       this.inFlightWrites += 1;
       this.term.write(data, () => {
-        this.inFlightWrites -= 1;
+        if (epoch !== this.sessionEpoch) return;
+        this.inFlightWrites = Math.max(0, this.inFlightWrites - 1);
         this.callbacks.onAck(endSeq, len);
         this.emitScrollState();
         this.callbacks.onRendered?.();
@@ -565,13 +593,15 @@ export class OtermView {
   private pumpWriteQueue(): void {
     const FRAME_BUDGET_MS = 8;
     const start = performance.now();
+    const epoch = this.sessionEpoch;
     while (this.writeQueue.length > 0) {
       const item = this.writeQueue.shift()!;
       if (item.isLast) {
         const { endSeq, totalBytes } = item;
         this.inFlightWrites += 1;
         this.term.write(item.data, () => {
-          this.inFlightWrites -= 1;
+          if (epoch !== this.sessionEpoch) return;
+          this.inFlightWrites = Math.max(0, this.inFlightWrites - 1);
           this.callbacks.onAck(endSeq, totalBytes);
           this.emitScrollState();
           this.callbacks.onRendered?.();
@@ -579,7 +609,8 @@ export class OtermView {
       } else {
         this.inFlightWrites += 1;
         this.term.write(item.data, () => {
-          this.inFlightWrites -= 1;
+          if (epoch !== this.sessionEpoch) return;
+          this.inFlightWrites = Math.max(0, this.inFlightWrites - 1);
         });
       }
       if (performance.now() - start >= FRAME_BUDGET_MS) {

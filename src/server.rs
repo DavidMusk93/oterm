@@ -682,7 +682,7 @@ impl Drop for ClientGuard {
 
 enum BgMsg {
     Frame(Bytes),
-    Context(ContextPayload),
+    Context(String, ContextPayload),
 }
 
 async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
@@ -867,8 +867,9 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                 let sess_ctx = Arc::clone(&sess);
                                 let tx_ctx = bg_tx.clone();
                                 tokio::spawn(async move {
+                                    let sid = sess_ctx.id.clone();
                                     if let Ok(ctx) = tokio::task::spawn_blocking(move || sess_ctx.inspect_context()).await {
-                                        let _ = tx_ctx.send(BgMsg::Context(ContextPayload {
+                                        let _ = tx_ctx.send(BgMsg::Context(sid, ContextPayload {
                                             cwd: ctx.cwd.to_string_lossy().to_string(),
                                             git_branch: ctx.git_branch,
                                             fg_command: ctx.fg_command,
@@ -1111,8 +1112,11 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                             break;
                         }
                     }
-                    BgMsg::Context(payload) => {
-                        if last_context.as_ref() != Some(&payload) {
+                    BgMsg::Context(sid, payload) => {
+                        let same_session = attached
+                            .as_ref()
+                            .map_or(false, |g| g.session.id == sid);
+                        if same_session && last_context.as_ref() != Some(&payload) {
                             let frame = encode_json_frame(OP_CONTEXT, &payload);
                             if ws_tx.send(Message::Binary(frame)).await.is_err() {
                                 break;
@@ -1151,10 +1155,11 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                         let tx = bg_tx.clone();
                         let flag = Arc::clone(&ctx_in_flight);
                         tokio::spawn(async move {
+                            let sid = sess.id.clone();
                             let res = tokio::task::spawn_blocking(move || sess.inspect_context()).await;
                             flag.store(false, Ordering::Release);
                             if let Ok(ctx) = res {
-                                let _ = tx.send(BgMsg::Context(ContextPayload {
+                                let _ = tx.send(BgMsg::Context(sid, ContextPayload {
                                     cwd: ctx.cwd.to_string_lossy().to_string(),
                                     git_branch: ctx.git_branch,
                                     fg_command: ctx.fg_command,

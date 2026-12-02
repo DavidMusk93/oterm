@@ -131,6 +131,7 @@ class OtermApp {
   private backendHost = "";
   private lastSentSize = "";
   private lastCtx = { cwd: "", branch: "", proc: "" };
+  private warpDraftBySession = new Map<string, string>();
   private sheetOpen = false;
 
   /// Device-local screen cache: id -> serialized screen + the byte offset it
@@ -1033,18 +1034,26 @@ class OtermApp {
   private switchSession(id: string): void {
     if (this.activeSessionId === id) {
       this.closeSessionSheet();
-      this.view.focus();
+      if (this.effectiveRenderMode === "raw") {
+        this.view.focus();
+      }
       return;
     }
     this.flushInput();
+    // Save outgoing tab's Warp input draft and screen cache before switching.
+    if (this.activeSessionId) {
+      this.warpDraftBySession.set(this.activeSessionId, this.warpInput.getDraft());
+    }
     this.attachedSessionId = null;
     this.followingPane = false;
-    // Persist the outgoing screen under its own id *before* switching, so a
-    // reload right after a switch still finds a cache entry.
+    this.bufferTrusted = false;
     this.captureSessionCache(this.activeSessionId);
     this.persistSessionCache(this.activeSessionId);
+
     this.activeSessionId = id;
     localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, id);
+    this.lastCtx = { cwd: "", branch: "", proc: "" };
+    this.warpInput.setDraft(this.warpDraftBySession.get(id) ?? "", false);
     this.localEcho?.clear();
     this.autocomplete?.clear();
     this.resetPendingAck();
@@ -1055,21 +1064,21 @@ class OtermApp {
     this.renderSessions();
     this.closeSessionSheet();
     // One xterm view is shared by all sessions: either paint this device's cached
-    // screen and ask only for the missing bytes, or fall back to a full snapshot.
+    // screen and ask only for the missing bytes, or clear the outgoing screen and
+    // request an authoritative full snapshot so tabs never bleed into each other.
     const cached = this.sessionCache.get(id);
     const grid = this.view.gridSize();
     if (cached && cached.cols === grid.cols && cached.rows === grid.rows) {
-      // Server snapshot bytes + their own offset: painting them and resuming with a
-      // delta is exact, no reflow or duplication involved.
-      this.view.restoreSnapshot(cached.data, cached.scrollBack ?? 0);
+      this.view.restoreSnapshot(cached.data, cached.scrollBack ?? 0, cached.seq);
       this.lastSeqBySession.set(id, cached.seq);
       this.attachActiveSession(false);
     } else {
-      // No usable cache for this grid: the pane's screen is the only truth, and
-      // replaying a serialization captured at another width would re-wrap it.
+      this.view.resetForSession(0n);
       this.attachActiveSession(true);
     }
-    this.view.focus();
+    if (this.effectiveRenderMode === "raw") {
+      this.view.focus();
+    }
   }
 
   private openSessionSheet(): void {
@@ -1621,9 +1630,13 @@ class OtermApp {
 
       switch (frame.type) {
         case "output":
+          // Strict attach gate: drop any in-flight bytes from an outgoing tab
+          // that arrived before the server acknowledged OP_ATTACH for this tab.
+          if (this.attachedSessionId !== this.activeSessionId) break;
           this.view.writeChunk(frame.data, frame.endSeq, false);
           break;
         case "snapshot":
+          if (this.attachedSessionId !== this.activeSessionId) break;
           // A snapshot replaces the screen: any optimistic ink painted over the old
           // one would survive as a duplicate glyph on top of the fresh content.
           if (frame.fullReset) {
@@ -1651,6 +1664,7 @@ class OtermApp {
           this.autocomplete.onResponse(frame.seq, frame.items);
           break;
         case "context": {
+          if (this.attachedSessionId !== this.activeSessionId) break;
           const shortCwd = frame.info.cwd.replace(/^\/root(?=\/|$)/, "~") || "~";
           if (shortCwd !== this.lastCtx.cwd) {
             this.lastCtx.cwd = shortCwd;
@@ -1692,6 +1706,7 @@ class OtermApp {
           break;
         }
         case "block_event": {
+          if (this.attachedSessionId !== this.activeSessionId) break;
           this.osc133Active = true;
           this.warpBlocks?.applyEvent(frame.event);
           if (frame.event.kind === "prompt_ready") {
