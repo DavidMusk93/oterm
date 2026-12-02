@@ -551,15 +551,63 @@ class OtermApp {
       true
     );
 
-    // Tapping the terminal must focus the hidden textarea (mobile keyboards do
-    // not always focus it after sheet/drawer interactions).
-    document.getElementById("terminal-wrap")!.addEventListener(
+    // Tap vs swipe disambiguation on mobile:
+    // - Desktop mouse: focus immediately on pointerdown.
+    // - Touch: NEVER focus on pointerdown (that pops up the soft keyboard right
+    //   as the user starts swiping/scrolling). Only focus on a clean short tap
+    //   (pointerup with < 8px travel and < 400ms duration).
+    const termWrapEl = document.getElementById("terminal-wrap")!;
+    let touchTap: { id: number; x: number; y: number; t: number; moved: boolean } | null = null;
+    const isInteractiveTarget = (target: HTMLElement | null) =>
+      !!target?.closest(".sticky-pill, .copy-sel-fab, .warp-latest-btn, .warp-input-bar, button, textarea, input");
+
+    termWrapEl.addEventListener(
       "pointerdown",
       (ev) => {
         if (this.sheetOpen) return;
         if (this.effectiveRenderMode === "blocks") return;
         const target = ev.target as HTMLElement | null;
-        if (target?.closest(".sticky-pill")) return;
+        if (isInteractiveTarget(target)) return;
+        if (ev.pointerType === "touch") {
+          touchTap = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, t: Date.now(), moved: false };
+          return;
+        }
+        if (this.followingPane && document.visibilityState === "visible") {
+          this.fitSessionToScreen();
+        }
+        this.view.focus();
+      },
+      { passive: true }
+    );
+    termWrapEl.addEventListener(
+      "pointermove",
+      (ev) => {
+        if (!touchTap || ev.pointerId !== touchTap.id || touchTap.moved) return;
+        if (Math.hypot(ev.clientX - touchTap.x, ev.clientY - touchTap.y) >= 8) {
+          touchTap.moved = true;
+        }
+      },
+      { passive: true }
+    );
+    termWrapEl.addEventListener(
+      "pointercancel",
+      (ev) => {
+        if (touchTap && ev.pointerId === touchTap.id) {
+          touchTap = null;
+        }
+      },
+      { passive: true }
+    );
+    termWrapEl.addEventListener(
+      "pointerup",
+      (ev) => {
+        if (!touchTap || ev.pointerId !== touchTap.id) return;
+        const tap = touchTap;
+        touchTap = null;
+        if (tap.moved || Date.now() - tap.t >= 400) return;
+        if (this.sheetOpen || this.effectiveRenderMode === "blocks") return;
+        const target = ev.target as HTMLElement | null;
+        if (isInteractiveTarget(target)) return;
         if (this.followingPane && document.visibilityState === "visible") {
           this.fitSessionToScreen();
         }
