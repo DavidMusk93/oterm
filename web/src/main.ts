@@ -13,6 +13,7 @@ import {
 import { OtermView } from "./terminal";
 import { WarpBlocksView } from "./blocks_view";
 import { WarpInputBar } from "./input_bar";
+import { copyTextToClipboard } from "./clipboard";
 import { initMobileSupport, initTouchScroll, type MobileController } from "./mobile";
 import { AutocompleteController } from "./autocomplete";
 import { LocalEchoOverlay, isInteractiveShell } from "./local_echo";
@@ -188,6 +189,13 @@ class OtermApp {
   private ctxBranch = document.getElementById("ctx-branch")!;
   private ctxProc = document.getElementById("ctx-proc")!;
   private btnCopyBlock = document.getElementById("btn-copy-block")!;
+  private btnSelectCopy = document.getElementById("btn-select-copy")!;
+  private btnCopySelection = document.getElementById("btn-copy-selection")!;
+  private copyOverlay = document.getElementById("copy-overlay")!;
+  private copySheetPre = document.getElementById("copy-sheet-pre")!;
+  private copyBtnSelected = document.getElementById("copy-btn-selected")!;
+  private copyBtnAll = document.getElementById("copy-btn-all")!;
+  private copyBtnClose = document.getElementById("copy-btn-close")!;
 
   private authOverlay = document.getElementById("auth-overlay")!;
   private authTitle = document.getElementById("auth-title")!;
@@ -286,6 +294,12 @@ class OtermApp {
       onLayoutChanged: () => {
         this.localEcho?.invalidateMetrics();
         this.autocomplete?.invalidateMetrics();
+      },
+      onCopyFeedback: (ok, label) => {
+        this.toast(ok ? (label || "Copied") : "Copy failed");
+      },
+      onSelectionChange: (hasSelection) => {
+        this.btnCopySelection.classList.toggle("hidden", !hasSelection || this.effectiveRenderMode === "blocks");
       },
     });
 
@@ -558,6 +572,58 @@ class OtermApp {
     this.btnLock.addEventListener("click", async () => {
       await fetch("./api/auth/logout", { method: "POST" }).catch(() => {});
       this.lockSession("Locked manually. Your terminal sessions continue running in the background.");
+    });
+
+    // Select & Copy overlay (bypasses tmux mouse tracking & WebGL canvas on mobile/desktop)
+    const openCopySheet = () => {
+      const text = this.view.extractPlainText(400);
+      this.copySheetPre.textContent = text || "(terminal buffer is empty)";
+      this.copyOverlay.classList.remove("hidden");
+      this.copyOverlay.setAttribute("aria-hidden", "false");
+      window.requestAnimationFrame(() => {
+        this.copySheetPre.scrollTop = this.copySheetPre.scrollHeight;
+      });
+    };
+    const closeCopySheet = () => {
+      this.copyOverlay.classList.add("hidden");
+      this.copyOverlay.setAttribute("aria-hidden", "true");
+    };
+    this.btnSelectCopy.addEventListener("click", () => {
+      if (this.view.term.hasSelection()) {
+        void this.view.copySelection().then((ok) => {
+          this.toast(ok ? "Copied selection" : "Copy failed");
+        });
+        return;
+      }
+      openCopySheet();
+    });
+    this.btnCopySelection.addEventListener("pointerdown", (e) => e.stopPropagation());
+    this.btnCopySelection.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      void this.view.copySelection().then((ok) => {
+        this.toast(ok ? "Copied selection" : "Copy failed");
+      });
+    });
+    this.copyBtnClose.addEventListener("click", closeCopySheet);
+    this.copyOverlay.addEventListener("click", (e) => {
+      if (e.target === this.copyOverlay) closeCopySheet();
+    });
+    this.copyBtnSelected.addEventListener("click", async () => {
+      const sel = window.getSelection()?.toString() || "";
+      if (!sel) {
+        this.toast("Long-press or drag to select text first");
+        return;
+      }
+      const ok = await copyTextToClipboard(sel);
+      this.toast(ok ? "Copied selected text" : "Copy failed");
+      if (ok) closeCopySheet();
+    });
+    this.copyBtnAll.addEventListener("click", async () => {
+      const text = this.copySheetPre.textContent || "";
+      const ok = await copyTextToClipboard(text);
+      this.toast(ok ? "Copied terminal text" : "Copy failed");
+      if (ok) closeCopySheet();
     });
 
     // Search bar

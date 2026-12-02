@@ -1,5 +1,6 @@
 import type { BlockEvent, BlockSyncPayload, WarpBlock } from "./protocol";
 import { renderAnsiToFragment, stripAnsi } from "./ansi";
+import { copyTextToClipboard } from "./clipboard";
 
 export interface WarpBlocksCallbacks {
   onRerunCommand: (cmd: string) => void;
@@ -241,9 +242,9 @@ export class WarpBlocksView {
     const last = this.blocks.get(this.blockOrder[this.blockOrder.length - 1]);
     if (!last) return false;
     const text = `$ ${last.command}\n${stripAnsi(last.output)}`.trim();
-    navigator.clipboard?.writeText(text).then(() => {
-      this.callbacks.onCopySuccess("Copied last block");
-    }).catch(() => {});
+    void copyTextToClipboard(text).then((ok) => {
+      this.callbacks.onCopySuccess(ok ? "Copied last block" : "Copy failed");
+    });
     return true;
   }
 
@@ -317,9 +318,9 @@ export class WarpBlocksView {
       const cur = this.blocks.get(blk.id);
       if (!cur) return;
       const plain = stripAnsi(cur.output).trim() || cur.command;
-      navigator.clipboard?.writeText(plain).then(() => {
-        this.callbacks.onCopySuccess("Copied block output");
-      }).catch(() => {});
+      void copyTextToClipboard(plain).then((ok) => {
+        this.callbacks.onCopySuccess(ok ? "Copied block output" : "Copy failed");
+      });
     });
 
     const rerunBtn = document.createElement("button");

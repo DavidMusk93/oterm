@@ -7,7 +7,7 @@
   <title>oterm</title>
   <link rel="icon" type="image/svg+xml" href="./logo.svg?v=4" />
   <link rel="stylesheet" href="./xterm.css" />
-  <link rel="stylesheet" href="./styles.css?v=8" />
+  <link rel="stylesheet" href="./styles.css?v=9" />
 </head>
 <body>
   <div id="app">
@@ -33,6 +33,7 @@
       <div class="topbar-right">
         <button id="btn-render-mode" class="mode-pill" title="Toggle Warp Blocks / Raw Terminal">Blocks</button>
         <span id="size-badge" class="badge hide-sm">80×24</span>
+        <button id="btn-select-copy" class="icon-btn" title="Select &amp; Copy terminal text">⧉</button>
         <button id="btn-search" class="icon-btn" title="Search scrollback (Ctrl+Shift+F)">⌕</button>
         <button id="btn-font-dec" class="icon-btn hide-sm" title="Decrease font (Ctrl+-)">A-</button>
         <button id="btn-font-inc" class="icon-btn hide-sm" title="Increase font (Ctrl++)">A+</button>
@@ -104,6 +105,7 @@
       <div id="local-echo" class="local-echo hidden"></div>
       <div id="ac-ghost" class="ac-ghost hidden"></div>
       <div id="ac-popup" class="ac-popup hidden"></div>
+      <button id="btn-copy-selection" class="copy-sel-fab hidden" type="button" title="Copy selected text">⧉ Copy Selection</button>
       <div id="sticky-history-pill" class="sticky-pill hidden">
         <span id="sticky-lines-text" class="sticky-meta">↑ History</span>
         <button id="btn-sticky-prev" class="sticky-btn" title="Previous command block">↑ Prev</button>
@@ -190,6 +192,21 @@
       </form>
     </div>
 
+    <!-- Native Select & Copy Sheet (works on mobile & desktop even with tmux mouse on / WebGL canvas) -->
+    <div id="copy-overlay" class="modal-overlay hidden" aria-hidden="true">
+      <section class="copy-card" role="dialog" aria-modal="true" aria-label="Select and copy terminal text">
+        <header class="copy-head">
+          <span class="copy-title">Select &amp; Copy</span>
+          <div class="copy-head-actions">
+            <button type="button" id="copy-btn-selected" class="mini-btn primary">Copy Selected</button>
+            <button type="button" id="copy-btn-all" class="mini-btn">Copy All</button>
+            <button type="button" id="copy-btn-close" class="mini-btn">✕</button>
+          </div>
+        </header>
+        <pre id="copy-sheet-pre" class="copy-sheet-pre"></pre>
+      </section>
+    </div>
+
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
 
@@ -233,6 +250,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=10"></script>
+  <script type="module" src="./app.js?v=11"></script>
 </body>
 </html>

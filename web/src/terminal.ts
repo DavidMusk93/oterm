@@ -6,6 +6,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SearchAddon } from "@xterm/addon-search";
 import { ClipboardAddon } from "@xterm/addon-clipboard";
+import { copyTextToClipboard } from "./clipboard";
 
 export const THEMES: Record<string, ITheme> = {
   tokyo: {
@@ -175,6 +176,8 @@ export interface TerminalCallbacks {
    *  for an authoritative screen instead of appending contradictory bytes. */
   onResyncNeeded?: () => void;
   onLayoutChanged?: () => void;
+  onCopyFeedback?: (ok: boolean, label?: string) => void;
+  onSelectionChange?: (hasSelection: boolean) => void;
 }
 
 export class OtermView {
@@ -218,6 +221,7 @@ export class OtermView {
   /// attached viewer): fit only the font, never re-negotiate cols/rows.
   private followingGrid = false;
   private pumpScheduled = false;
+  private dataEmittedSinceInput = false;
 
   constructor(container: HTMLElement, callbacks: TerminalCallbacks) {
     this.container = container;
@@ -276,8 +280,13 @@ export class OtermView {
     this.installKeyHandlers();
 
     this.term.onData((data) => {
+      this.dataEmittedSinceInput = true;
       const transformed = this.callbacks.transformStickyModifiers(data);
       this.callbacks.onInput(transformed);
+    });
+
+    this.term.onSelectionChange(() => {
+      this.callbacks.onSelectionChange?.(this.term.hasSelection());
     });
 
     this.term.onBinary((data) => {
@@ -355,6 +364,41 @@ export class OtermView {
       ta.setAttribute("spellcheck", "false");
       // 16px prevents iOS Safari from auto-zooming the viewport on focus.
       ta.style.fontSize = "16px";
+
+      // Workaround for xterm.js 5.5.0 mobile CJK punctuation bug:
+      // Mobile Chinese keyboards often fire keydown(keyCode=229) followed by
+      // input(inputType="insertText", composed=true) WITHOUT compositionstart/end
+      // for full-width punctuation (，。！？；：“”（）【】《》、). xterm.js drops
+      // these because its _inputEvent checks `(!e.composed || !this._keyDownSeen)`.
+      let composing = false;
+      ta.addEventListener("compositionstart", () => {
+        composing = true;
+      });
+      ta.addEventListener("compositionend", () => {
+        composing = false;
+      });
+      ta.addEventListener(
+        "beforeinput",
+        () => {
+          this.dataEmittedSinceInput = false;
+        },
+        true
+      );
+      ta.addEventListener("input", (ev: Event) => {
+        if (composing) return;
+        const ie = ev as InputEvent;
+        if (ie.isComposing) return;
+        if (
+          ie.data &&
+          (ie.inputType === "insertText" || ie.inputType === "insertFromComposition") &&
+          !this.dataEmittedSinceInput
+        ) {
+          const text = ie.data;
+          ta.value = "";
+          const transformed = this.callbacks.transformStickyModifiers(text);
+          this.callbacks.onInput(transformed);
+        }
+      });
     }
   }
 
@@ -375,18 +419,22 @@ export class OtermView {
       if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === "c") {
         const sel = this.term.getSelection();
         if (sel) {
-          navigator.clipboard?.writeText(sel).catch(() => {});
+          void copyTextToClipboard(sel).then((ok) => {
+            this.callbacks.onCopyFeedback?.(ok, "Copied selection");
+          });
         }
         ev.preventDefault();
         return false;
       }
 
-      // Smart Ctrl+C: copy if selection exists, else send SIGINT
-      if (ev.ctrlKey && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "c") {
+      // Smart Ctrl+C / Cmd+C: copy if selection exists, else send SIGINT (Ctrl+C only)
+      if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "c") {
         if (this.term.hasSelection()) {
           const sel = this.term.getSelection();
           if (sel) {
-            navigator.clipboard?.writeText(sel).catch(() => {});
+            void copyTextToClipboard(sel).then((ok) => {
+              this.callbacks.onCopyFeedback?.(ok, "Copied selection");
+            });
             this.term.clearSelection();
           }
           ev.preventDefault();
@@ -884,12 +932,42 @@ export class OtermView {
 
     const block = lines.join("\n").trim();
     if (!block) return false;
-    try {
-      await navigator.clipboard.writeText(block);
-      return true;
-    } catch {
-      return false;
+    return copyTextToClipboard(block);
+  }
+
+  public async copySelection(): Promise<boolean> {
+    const sel = this.term.getSelection();
+    if (!sel) return false;
+    const ok = await copyTextToClipboard(sel);
+    if (ok) this.term.clearSelection();
+    return ok;
+  }
+
+  /**
+   * Extracts clean unwrapped plain text from the active xterm buffer (recent
+   * scrollback + visible screen) so mobile & desktop users can natively select
+   * and copy any text even when tmux `mouse on` + WebGL canvas are active.
+   */
+  public extractPlainText(maxLines = 400): string {
+    const buf = this.term.buffer.active;
+    const total = buf.length;
+    const start = Math.max(0, total - maxLines);
+    const lines: string[] = [];
+    for (let r = start; r < total; r++) {
+      const line = buf.getLine(r);
+      if (!line) continue;
+      const text = line.translateToString(true);
+      if (line.isWrapped && lines.length > 0) {
+        lines[lines.length - 1] += text;
+      } else {
+        lines.push(text);
+      }
     }
+    // Trim trailing empty rows at the bottom of the screen
+    while (lines.length > 0 && lines[lines.length - 1].trim() === "") {
+      lines.pop();
+    }
+    return lines.join("\n");
   }
 
   public focus(): void {
