@@ -178,6 +178,7 @@ export interface TerminalCallbacks {
   onLayoutChanged?: () => void;
   onCopyFeedback?: (ok: boolean, label?: string) => void;
   onSelectionChange?: (hasSelection: boolean) => void;
+  onMobileKeyboardChange?: (open: boolean) => void;
 }
 
 export class OtermView {
@@ -222,6 +223,8 @@ export class OtermView {
   private followingGrid = false;
   private pumpScheduled = false;
   private dataEmittedSinceInput = false;
+  private mobileKeyboardOpen = false;
+  private helperTextarea: HTMLTextAreaElement | null = null;
 
   constructor(container: HTMLElement, callbacks: TerminalCallbacks) {
     this.container = container;
@@ -358,12 +361,30 @@ export class OtermView {
   private hardenHelperTextarea(): void {
     const ta = this.container.querySelector("textarea.xterm-helper-textarea");
     if (ta instanceof HTMLTextAreaElement) {
+      this.helperTextarea = ta;
       ta.setAttribute("autocorrect", "off");
       ta.setAttribute("autocapitalize", "off");
       ta.setAttribute("autocomplete", "off");
       ta.setAttribute("spellcheck", "false");
       // 16px prevents iOS Safari from auto-zooming the viewport on focus.
       ta.style.fontSize = "16px";
+
+      // Mobile-only read/write separation: keep the hidden xterm textarea
+      // readOnly + inputMode="none" unless explicitly unlocked via the bottom
+      // ⌨ button. This prevents xterm.js's own synthetic mousedown->focus()
+      // from ever popping up the soft keyboard during swipes or scroll-stops.
+      if (this.coarsePointer) {
+        ta.readOnly = true;
+        ta.inputMode = "none";
+        ta.addEventListener("blur", () => {
+          if (this.mobileKeyboardOpen) {
+            this.mobileKeyboardOpen = false;
+            ta.readOnly = true;
+            ta.inputMode = "none";
+            this.callbacks.onMobileKeyboardChange?.(false);
+          }
+        });
+      }
 
       // Workaround for xterm.js 5.5.0 mobile CJK punctuation bug:
       // Mobile Chinese keyboards often fire keydown(keyCode=229) followed by
@@ -971,7 +992,34 @@ export class OtermView {
   }
 
   public focus(): void {
+    if (this.coarsePointer && !this.mobileKeyboardOpen) {
+      return;
+    }
     this.term.focus();
+  }
+
+  /** Explicitly toggles the mobile soft keyboard via the bottom ⌨ button. */
+  public toggleMobileKeyboard(): boolean {
+    const ta = this.helperTextarea;
+    if (!ta) return false;
+    if (this.mobileKeyboardOpen) {
+      this.mobileKeyboardOpen = false;
+      ta.readOnly = true;
+      ta.inputMode = "none";
+      ta.blur();
+      this.callbacks.onMobileKeyboardChange?.(false);
+      return false;
+    }
+    this.mobileKeyboardOpen = true;
+    ta.readOnly = false;
+    ta.inputMode = "text";
+    ta.focus();
+    this.callbacks.onMobileKeyboardChange?.(true);
+    return true;
+  }
+
+  public isMobileKeyboardOpen(): boolean {
+    return this.mobileKeyboardOpen;
   }
 
   public dispose(): void {

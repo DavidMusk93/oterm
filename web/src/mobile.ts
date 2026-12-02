@@ -5,6 +5,8 @@ export interface MobileController {
   toggleBar: () => void;
   /** Hydrates shortcut metrics from the server after authentication. */
   hydrateFromServer: () => void;
+  /** Syncs the visual active state of the sticky ⌨ keyboard toggle button. */
+  setKeyboardActive: (open: boolean) => void;
 }
 
 interface KeyStat {
@@ -65,11 +67,21 @@ export interface MobileSupportCallbacks {
   onFontAdjust?: (delta: number) => void;
   onInsertText?: (text: string) => boolean;
   onHistoryNav?: (dir: -1 | 1) => boolean;
+  onToggleKeyboard?: () => boolean;
 }
 
 export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController {
-  const { onSendInput, onPaste, onViewportResize, onFontAdjust, onInsertText, onHistoryNav } = cbs;
+  const {
+    onSendInput,
+    onPaste,
+    onViewportResize,
+    onFontAdjust,
+    onInsertText,
+    onHistoryNav,
+    onToggleKeyboard,
+  } = cbs;
   const bar = document.getElementById("mobile-bar")!;
+  const kbdBtn = document.getElementById("btn-mobile-kbd");
   const ctrlBtn = document.getElementById("mod-ctrl")!;
   const altBtn = document.getElementById("mod-alt")!;
   const pasteBtn = document.getElementById("btn-mobile-paste")!;
@@ -297,6 +309,11 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
   bar.addEventListener("click", (e) => {
     const btn = (e.target as HTMLElement).closest("button");
     if (!btn) return;
+    if (btn === kbdBtn) {
+      const open = onToggleKeyboard?.() ?? false;
+      kbdBtn?.classList.toggle("active", open);
+      return;
+    }
     recordKeyTap(btn.dataset.keyId);
 
     if (btn === ctrlBtn) {
@@ -362,6 +379,9 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
       onViewportResize();
     },
     hydrateFromServer,
+    setKeyboardActive: (open: boolean) => {
+      kbdBtn?.classList.toggle("active", open);
+    },
   };
 }
 
