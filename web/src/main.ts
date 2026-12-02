@@ -596,12 +596,12 @@ class OtermApp {
       (ev) => {
         if (this.sheetOpen) return;
         if (this.effectiveRenderMode === "blocks") return;
-        if (ev.pointerType === "touch") return;
         const target = ev.target as HTMLElement | null;
         if (isInteractiveTarget(target)) return;
         if (this.followingPane && document.visibilityState === "visible") {
           this.fitSessionToScreen();
         }
+        if (ev.pointerType === "touch") return;
         this.view.focus();
       },
       { passive: true }
@@ -2051,7 +2051,13 @@ class OtermApp {
 
     this.warpViewEl.classList.toggle("hidden", next !== "blocks");
     this.terminalMountEl.classList.toggle("hidden", next === "blocks");
-    this.contextBarEl.classList.toggle("hidden", next === "blocks");
+    const isMobileTui =
+      next === "raw" &&
+      window.matchMedia("(max-width: 640px)").matches &&
+      (this.ctxAltScreen || !this.ctxEchoEnabled || (this.lastCtx.proc !== "" && !isInteractiveShell(this.lastCtx.proc)));
+    const hideCtxBar = next === "blocks" || isMobileTui;
+    const ctxChanged = this.contextBarEl.classList.contains("hidden") !== hideCtxBar;
+    this.contextBarEl.classList.toggle("hidden", hideCtxBar);
     if (next === "blocks") {
       this.stickyPill.classList.add("hidden");
     }
@@ -2068,11 +2074,11 @@ class OtermApp {
       this.btnRenderMode.title = "Raw Terminal (click for Warp Block Mode)";
     }
 
-    if (changed) {
+    if (changed || ctxChanged) {
       if (next === "raw") {
         window.requestAnimationFrame(() => {
           this.view.fitNow();
-          this.view.focus();
+          if (changed) this.view.focus();
         });
       } else {
         this.warpBlocks?.scrollToBottom();

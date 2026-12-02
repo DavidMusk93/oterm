@@ -391,6 +391,8 @@ export class OtermView {
       // input(inputType="insertText", composed=true) WITHOUT compositionstart/end
       // for full-width punctuation (，。！？；：“”（）【】《》、). xterm.js drops
       // these because its _inputEvent checks `(!e.composed || !this._keyDownSeen)`.
+      // Reset the flag on keydown (NOT beforeinput, which fires AFTER keypress
+      // already emitted Space/ASCII!) and ONLY fall back for non-ASCII chars.
       let composing = false;
       ta.addEventListener("compositionstart", () => {
         composing = true;
@@ -399,7 +401,7 @@ export class OtermView {
         composing = false;
       });
       ta.addEventListener(
-        "beforeinput",
+        "keydown",
         () => {
           this.dataEmittedSinceInput = false;
         },
@@ -411,6 +413,7 @@ export class OtermView {
         if (ie.isComposing) return;
         if (
           ie.data &&
+          /[^\x00-\x7f]/.test(ie.data) &&
           (ie.inputType === "insertText" || ie.inputType === "insertFromComposition") &&
           !this.dataEmittedSinceInput
         ) {
@@ -754,7 +757,27 @@ export class OtermView {
       this.term.options.fontSize = this.preferredFontSize;
     }
     try {
-      this.fitAddon.fit();
+      // FitAddon subtracts a phantom ~14px desktop scrollbar width even on
+      // mobile (where scrollbars are 0px overlay), leaving an ugly blank strip
+      // on the right edge. Compute exact cols/rows from container width/height
+      // when cell metrics are available, falling back to fitAddon.fit().
+      const core = (this.term as unknown as {
+        _core?: {
+          _renderService?: {
+            dimensions?: { css?: { cell?: { width: number; height: number } } };
+          };
+        };
+      })._core;
+      const cell = core?._renderService?.dimensions?.css?.cell;
+      if (cell && cell.width > 0 && cell.height > 0) {
+        const targetCols = Math.max(2, Math.floor(rect.width / cell.width));
+        const targetRows = Math.max(1, Math.floor(rect.height / cell.height));
+        if (this.term.cols !== targetCols || this.term.rows !== targetRows) {
+          this.term.resize(targetCols, targetRows);
+        }
+      } else {
+        this.fitAddon.fit();
+      }
     } catch {
       // Container might be hidden during layout transition
     }
