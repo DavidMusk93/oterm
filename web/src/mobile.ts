@@ -5,12 +5,17 @@ export interface MobileController {
   toggleBar: () => void;
 }
 
-export function initMobileSupport(
-  onSendInput: (data: string) => void,
-  onPaste: () => void,
-  onViewportResize: () => void,
-  onFontAdjust?: (delta: number) => void
-): MobileController {
+export interface MobileSupportCallbacks {
+  onSendInput: (data: string) => void;
+  onPaste: () => void;
+  onViewportResize: () => void;
+  onFontAdjust?: (delta: number) => void;
+  onInsertText?: (text: string) => boolean;
+  onHistoryNav?: (dir: -1 | 1) => boolean;
+}
+
+export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController {
+  const { onSendInput, onPaste, onViewportResize, onFontAdjust, onInsertText, onHistoryNav } = cbs;
   const bar = document.getElementById("mobile-bar")!;
   const ctrlBtn = document.getElementById("mod-ctrl")!;
   const altBtn = document.getElementById("mod-alt")!;
@@ -21,10 +26,14 @@ export function initMobileSupport(
   let stickyCtrl = false;
   let stickyAlt = false;
 
-  const isTouch = "ontouchstart" in window || navigator.maxTouchPoints > 0;
-  if (isTouch) {
-    bar.classList.remove("hidden");
-  }
+  const isMobileLike =
+    "ontouchstart" in window ||
+    navigator.maxTouchPoints > 0 ||
+    window.matchMedia("(pointer: coarse)").matches ||
+    window.matchMedia("(max-width: 768px)").matches;
+  // Always keep the shortcut bar visible on mobile/touch viewports; hide by
+  // default only on desktop (where users can still toggle it via the topbar).
+  bar.classList.toggle("hidden", !isMobileLike);
 
   // Note: do NOT set `navigator.virtualKeyboard.overlaysContent = true` here —
   // index.html uses `interactive-widget=resizes-content` so Chromium Android
@@ -140,9 +149,25 @@ export function initMobileSupport(
       return;
     }
 
+    const nav = btn.dataset.nav;
+    if ((nav === "up" || nav === "down") && !stickyCtrl && !stickyAlt) {
+      if (onHistoryNav?.(nav === "up" ? -1 : 1)) {
+        return;
+      }
+    }
+
+    const insertText = btn.dataset.insert;
+    if (insertText && !stickyCtrl && !stickyAlt) {
+      if (onInsertText?.(insertText)) {
+        return;
+      }
+    }
+
     const rawSeq = btn.dataset.seq;
     if (rawSeq) {
-      const unescaped = rawSeq.replace(/\\x1b/g, "\x1b");
+      const unescaped = rawSeq.replace(/\\x([0-9a-fA-F]{2})/g, (_, hex) =>
+        String.fromCharCode(parseInt(hex, 16))
+      );
       onSendInput(applyModifiers(unescaped));
     }
   });
@@ -201,6 +226,11 @@ export function initTouchScroll(opts: TouchScrollOptions): () => void {
 
   const onStart = (ev: TouchEvent) => {
     if (ev.touches.length !== 1) {
+      dragging = false;
+      return;
+    }
+    const target = ev.target as HTMLElement | null;
+    if (target?.closest(".sticky-pill, .warp-latest-btn, .warp-input-bar, button, textarea, input")) {
       dragging = false;
       return;
     }

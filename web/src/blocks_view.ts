@@ -43,6 +43,8 @@ export class WarpBlocksView {
   private dirtyBodyIds = new Set<number>();
   private renderRaf: number | null = null;
   private stickToBottom = true;
+  private jumpingToBottom = false;
+  private jumpTimer: number | null = null;
   private runningBlockId: number | null = null;
   private osc133Active = false;
 
@@ -62,14 +64,25 @@ export class WarpBlocksView {
     this.container.addEventListener(
       "scroll",
       () => {
+        if (this.jumpingToBottom) return;
         const dist = this.container.scrollHeight - this.container.scrollTop - this.container.clientHeight;
-        this.stickToBottom = dist <= 36;
+        this.stickToBottom = dist <= 48;
         this.latestBtn.classList.toggle("hidden", this.stickToBottom);
       },
       { passive: true }
     );
 
-    this.latestBtn.addEventListener("click", () => {
+    // Stop touch/pointer events on the floating button from bubbling to parent
+    // terminal handlers, and trigger jump immediately on tap/click.
+    this.latestBtn.addEventListener("pointerdown", (e) => {
+      e.stopPropagation();
+    });
+    this.latestBtn.addEventListener("touchstart", (e) => {
+      e.stopPropagation();
+    }, { passive: true });
+    this.latestBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       this.scrollToBottom();
     });
   }
@@ -185,8 +198,42 @@ export class WarpBlocksView {
 
   public scrollToBottom(): void {
     this.stickToBottom = true;
+    this.jumpingToBottom = true;
     this.latestBtn.classList.add("hidden");
-    this.container.scrollTop = this.container.scrollHeight;
+    if (this.jumpTimer !== null) {
+      window.clearTimeout(this.jumpTimer);
+    }
+
+    // Cancel any active iOS/Android touch momentum scrolling so it cannot
+    // overwrite scrollTop on the next frame.
+    const prevOverflow = this.container.style.overflowY;
+    this.container.style.overflowY = "hidden";
+    void this.container.offsetHeight;
+    this.container.style.overflowY = prevOverflow;
+
+    const snap = () => {
+      const last = this.listEl.lastElementChild;
+      if (last instanceof HTMLElement) {
+        last.scrollIntoView({ block: "end", behavior: "auto" });
+      }
+      this.container.scrollTop = this.container.scrollHeight;
+    };
+
+    snap();
+    // Re-assert across 2 animation frames because `content-visibility: auto`
+    // expands real heights as offscreen bottom blocks enter layout.
+    window.requestAnimationFrame(() => {
+      snap();
+      window.requestAnimationFrame(() => {
+        snap();
+      });
+    });
+
+    this.jumpTimer = window.setTimeout(() => {
+      this.jumpTimer = null;
+      this.jumpingToBottom = false;
+      snap();
+    }, 260);
   }
 
   public copyLastBlockOutput(): boolean {

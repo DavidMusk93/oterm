@@ -205,23 +205,37 @@ class OtermApp {
   private searchInput = document.getElementById("search-input") as HTMLInputElement;
 
   public async start(): Promise<void> {
-    this.mobile = initMobileSupport(
-      (data) => this.sendInput(data),
-      () => {
+    this.mobile = initMobileSupport({
+      onSendInput: (data) => this.sendInput(data),
+      onPaste: () => {
         if (this.effectiveRenderMode === "blocks") {
           navigator.clipboard?.readText().then((text) => {
-            if (text) this.warpInput.setDraft(text);
+            if (text) this.warpInput.insertText(text);
           }).catch(() => {});
         } else {
           this.view.pasteFromClipboard();
         }
       },
-      () => this.view?.scheduleFit(),
-      (delta) => {
+      onViewportResize: () => this.view?.scheduleFit(),
+      onFontAdjust: (delta) => {
         const size = this.view.adjustFontSize(delta);
         this.toast(`Font: ${size}px`);
-      }
-    );
+      },
+      onInsertText: (text) => {
+        if (this.effectiveRenderMode === "blocks") {
+          this.warpInput.insertText(text);
+          return true;
+        }
+        return false;
+      },
+      onHistoryNav: (dir) => {
+        if (this.effectiveRenderMode === "blocks") {
+          this.warpInput.navigateHistory(dir);
+          return true;
+        }
+        return false;
+      },
+    });
 
     const mount = document.getElementById("terminal-mount")!;
     this.view = new OtermView(mount, {
@@ -453,9 +467,15 @@ class OtermApp {
     });
 
     // Scroll to bottom & Warp-style command block navigation
-    this.scrollFab.addEventListener("click", () => {
+    this.stickyPill.addEventListener("pointerdown", (e) => e.stopPropagation());
+    this.stickyPill.addEventListener("touchstart", (e) => e.stopPropagation(), { passive: true });
+    this.scrollFab.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       this.view.scrollToBottom();
-      this.view.focus();
+      if (!window.matchMedia("(pointer: coarse)").matches) {
+        this.view.focus();
+      }
     });
     document.getElementById("btn-sticky-prev")!.addEventListener("click", () => {
       this.view.jumpPrevCommand();

@@ -739,8 +739,24 @@ export class OtermView {
   }
 
   public scrollToBottom(): void {
-    this.term.scrollToBottom();
-    this.emitScrollState();
+    // Cancel active mobile momentum scroll on .xterm-viewport so it cannot
+    // bounce back up on the next frame after jumping to bottom.
+    const vp = this.container.querySelector<HTMLElement>(".xterm-viewport");
+    if (vp) {
+      const prev = vp.style.overflowY;
+      vp.style.overflowY = "hidden";
+      void vp.offsetHeight;
+      vp.style.overflowY = prev;
+    }
+    const snap = () => {
+      this.term.scrollToBottom();
+      if (vp) {
+        vp.scrollTop = vp.scrollHeight;
+      }
+      this.emitScrollState();
+    };
+    snap();
+    window.requestAnimationFrame(() => snap());
   }
 
   private emitScrollState(): void {

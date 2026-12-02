@@ -7,7 +7,7 @@
   <title>oterm</title>
   <link rel="icon" type="image/svg+xml" href="./logo.svg?v=4" />
   <link rel="stylesheet" href="./xterm.css" />
-  <link rel="stylesheet" href="./styles.css?v=7" />
+  <link rel="stylesheet" href="./styles.css?v=8" />
 </head>
 <body>
   <div id="app">
@@ -125,26 +125,27 @@
       </div>
     </footer>
 
-    <div id="mobile-bar" class="mobile-bar hidden">
-      <button data-key="Escape">Esc</button>
+    <div id="mobile-bar" class="mobile-bar">
+      <button id="btn-mobile-ctrlc" class="mobile-key-danger" data-seq="\x03" title="Interrupt (Ctrl+C)">^C</button>
       <button data-key="Tab">Tab</button>
+      <button data-key="Escape">Esc</button>
+      <button data-seq="\x1b[A" data-nav="up">↑</button>
+      <button data-seq="\x1b[B" data-nav="down">↓</button>
+      <button id="btn-mobile-paste">Paste</button>
       <button id="mod-ctrl" data-mod="ctrl">Ctrl</button>
-      <button id="mod-alt" data-mod="alt">Alt</button>
-      <button data-seq="\x1b[A">↑</button>
-      <button data-seq="\x1b[B">↓</button>
       <button data-seq="\x1b[D">←</button>
       <button data-seq="\x1b[C">→</button>
-      <button data-seq="|">|</button>
-      <button data-seq="/">/</button>
-      <button data-seq="-">-</button>
-      <button data-seq="~">~</button>
+      <button data-seq="/" data-insert="/">/</button>
+      <button data-seq="-" data-insert="-">-</button>
+      <button data-seq="~" data-insert="~">~</button>
+      <button data-seq="|" data-insert="|">|</button>
+      <button id="mod-alt" data-mod="alt">Alt</button>
+      <button id="btn-mobile-font-dec" aria-label="Decrease font size">A-</button>
+      <button id="btn-mobile-font-inc" aria-label="Increase font size">A+</button>
       <button data-seq="\x1b[H">Home</button>
       <button data-seq="\x1b[F">End</button>
       <button data-seq="\x1b[5~">PgUp</button>
       <button data-seq="\x1b[6~">PgDn</button>
-      <button id="btn-mobile-paste">Paste</button>
-      <button id="btn-mobile-font-dec" aria-label="Decrease font size">A-</button>
-      <button id="btn-mobile-font-inc" aria-label="Increase font size">A+</button>
     </div>
 
     <!-- Mobile session switcher (bottom sheet) -->
@@ -232,6 +233,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=7"></script>
+  <script type="module" src="./app.js?v=8"></script>
 </body>
 </html>

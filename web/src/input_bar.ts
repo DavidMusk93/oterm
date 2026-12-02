@@ -75,6 +75,42 @@ export class WarpInputBar {
     this.textarea.focus();
   }
 
+  public insertText(text: string): void {
+    const start = this.textarea.selectionStart ?? this.textarea.value.length;
+    const end = this.textarea.selectionEnd ?? this.textarea.value.length;
+    const val = this.textarea.value;
+    this.textarea.value = val.slice(0, start) + text + val.slice(end);
+    const nextPos = start + text.length;
+    this.textarea.selectionStart = this.textarea.selectionEnd = nextPos;
+    this.historyIdx = -1;
+    this.autoResize();
+    this.textarea.focus();
+  }
+
+  public navigateHistory(dir: -1 | 1): void {
+    if (this.history.length === 0) return;
+    if (dir === -1) {
+      if (this.historyIdx === -1) {
+        this.draftBeforeHistory = this.textarea.value;
+        this.historyIdx = this.history.length - 1;
+      } else if (this.historyIdx > 0) {
+        this.historyIdx -= 1;
+      }
+      this.textarea.value = this.history[this.historyIdx];
+    } else if (this.historyIdx !== -1) {
+      if (this.historyIdx < this.history.length - 1) {
+        this.historyIdx += 1;
+        this.textarea.value = this.history[this.historyIdx];
+      } else {
+        this.historyIdx = -1;
+        this.textarea.value = this.draftBeforeHistory;
+      }
+    }
+    this.autoResize();
+    this.textarea.selectionStart = this.textarea.selectionEnd = this.textarea.value.length;
+    this.textarea.focus();
+  }
+
   private loadHistory(): void {
     try {
       const raw = localStorage.getItem(HISTORY_KEY);
