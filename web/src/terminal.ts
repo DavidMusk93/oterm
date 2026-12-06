@@ -224,6 +224,7 @@ export class OtermView {
   private pumpScheduled = false;
   private dataEmittedSinceInput = false;
   private mobileKeyboardOpen = false;
+  private suppressBlurSync = false;
   private helperTextarea: HTMLTextAreaElement | null = null;
 
   constructor(container: HTMLElement, callbacks: TerminalCallbacks) {
@@ -377,6 +378,7 @@ export class OtermView {
         ta.readOnly = true;
         ta.inputMode = "none";
         ta.addEventListener("blur", () => {
+          if (this.suppressBlurSync) return;
           if (this.mobileKeyboardOpen) {
             this.mobileKeyboardOpen = false;
             ta.readOnly = true;
@@ -1025,28 +1027,64 @@ export class OtermView {
     this.term.focus();
   }
 
-  /** Explicitly toggles the mobile soft keyboard via the bottom ⌨ button. */
-  public toggleMobileKeyboard(): boolean {
+  /** Explicitly opens the mobile soft keyboard on the hidden xterm textarea. */
+  public openMobileKeyboard(): void {
     const ta = this.helperTextarea;
-    if (!ta) return false;
-    if (this.mobileKeyboardOpen) {
-      this.mobileKeyboardOpen = false;
+    if (!ta) return;
+    // If Android Back / iOS Hide dismissed the keyboard without firing blur,
+    // `document.activeElement` stays on `ta`, making a bare `ta.focus()` a
+    // no-op. Reset focus synchronously inside the user gesture so the OS
+    // keyboard always summons on the very first tap.
+    this.suppressBlurSync = true;
+    try {
+      if (document.activeElement === ta) {
+        ta.blur();
+      }
+      this.mobileKeyboardOpen = true;
+      ta.readOnly = false;
+      ta.inputMode = "text";
+      ta.focus({ preventScroll: true });
+    } finally {
+      this.suppressBlurSync = false;
+    }
+    this.callbacks.onMobileKeyboardChange?.(true);
+  }
+
+  /** Explicitly closes and re-locks the mobile soft keyboard. */
+  public closeMobileKeyboard(): void {
+    const ta = this.helperTextarea;
+    this.mobileKeyboardOpen = false;
+    if (ta) {
       ta.readOnly = true;
       ta.inputMode = "none";
-      ta.blur();
-      this.callbacks.onMobileKeyboardChange?.(false);
+      if (document.activeElement === ta) {
+        this.suppressBlurSync = true;
+        try {
+          ta.blur();
+        } finally {
+          this.suppressBlurSync = false;
+        }
+      }
+    }
+    this.callbacks.onMobileKeyboardChange?.(false);
+  }
+
+  /** Explicitly toggles the mobile soft keyboard via the topbar ⌨ button. */
+  public toggleMobileKeyboard(): boolean {
+    if (this.mobileKeyboardOpen) {
+      this.closeMobileKeyboard();
       return false;
     }
-    this.mobileKeyboardOpen = true;
-    ta.readOnly = false;
-    ta.inputMode = "text";
-    ta.focus();
-    this.callbacks.onMobileKeyboardChange?.(true);
+    this.openMobileKeyboard();
     return true;
   }
 
   public isMobileKeyboardOpen(): boolean {
     return this.mobileKeyboardOpen;
+  }
+
+  public getHelperTextarea(): HTMLTextAreaElement | null {
+    return this.helperTextarea;
   }
 
   public dispose(): void {

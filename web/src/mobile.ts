@@ -5,8 +5,12 @@ export interface MobileController {
   toggleBar: () => void;
   /** Hydrates shortcut metrics from the server after authentication. */
   hydrateFromServer: () => void;
-  /** Syncs the visual active state of the sticky ⌨ keyboard toggle button. */
+  /** Syncs the visual active state of the topbar ⌨ keyboard toggle button. */
   setKeyboardActive: (open: boolean) => void;
+  /** True when the OS soft keyboard is physically visible (via visualViewport / VirtualKeyboard). */
+  isSoftKeyboardVisible: () => boolean;
+  /** True once this session has observed an OS soft keyboard shrinking the viewport. */
+  hasSeenSoftKeyboard: () => boolean;
 }
 
 interface KeyStat {
@@ -67,6 +71,7 @@ export interface MobileSupportCallbacks {
   onFontAdjust?: (delta: number) => void;
   onInsertText?: (text: string) => boolean;
   onHistoryNav?: (dir: -1 | 1) => boolean;
+  onSoftKeyboardChange?: (visible: boolean) => void;
 }
 
 export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController {
@@ -77,6 +82,7 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
     onFontAdjust,
     onInsertText,
     onHistoryNav,
+    onSoftKeyboardChange,
   } = cbs;
   const bar = document.getElementById("mobile-bar")!;
   const topbarRight = document.querySelector<HTMLElement>(".topbar-right");
@@ -109,7 +115,45 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
   // viewport, which is exactly what made swiping feel like constant re-render.
   let lastW = 0;
   let lastH = 0;
+  let baselineW = 0;
+  let baselineH = 0;
+  let softKeyboardVisible = false;
+  let everSawSoftKeyboard = false;
   let syncRaf: number | null = null;
+  const KB_OPEN_THRESHOLD = 130;
+  const KB_CLOSE_THRESHOLD = 80;
+  const vk = (navigator as Navigator & {
+    virtualKeyboard?: EventTarget & { boundingRect?: DOMRectReadOnly };
+  }).virtualKeyboard;
+
+  const updateSoftKeyboardState = (w: number, h: number) => {
+    // Track the un-shrunk baseline height per orientation so we detect soft
+    // keyboards accurately on BOTH iOS Safari (visualViewport shrinks while
+    // innerHeight stays full) and Android Chrome with
+    // interactive-widget=resizes-content (both shrink together).
+    if (baselineW === 0 || Math.abs(w - baselineW) > 40) {
+      baselineW = w;
+      baselineH = Math.max(h, Math.round(window.innerHeight));
+    } else {
+      const candidateMax = Math.max(h, Math.round(window.innerHeight));
+      if (candidateMax > baselineH) {
+        baselineH = candidateMax;
+      }
+    }
+    const vkRectH = Math.round(vk?.boundingRect?.height ?? 0);
+    const vvShrink = Math.max(0, baselineH - h);
+    const kbHeight = Math.max(vkRectH, vvShrink);
+
+    if (!softKeyboardVisible && kbHeight >= KB_OPEN_THRESHOLD) {
+      softKeyboardVisible = true;
+      everSawSoftKeyboard = true;
+      onSoftKeyboardChange?.(true);
+    } else if (softKeyboardVisible && kbHeight <= KB_CLOSE_THRESHOLD) {
+      softKeyboardVisible = false;
+      onSoftKeyboardChange?.(false);
+    }
+  };
+
   const applyViewport = () => {
     const vv = window.visualViewport;
     // Snap back any iOS Safari viewport scroll drift when the soft keyboard opens.
@@ -119,6 +163,7 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
     const h = Math.round(vv ? vv.height : window.innerHeight);
     const w = Math.round(vv ? vv.width : window.innerWidth);
     if (h < 100 || w < 100) return;
+    updateSoftKeyboardState(w, h);
     if (h === lastH && w === lastW) return;
     lastH = h;
     lastW = w;
@@ -138,6 +183,7 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
     window.visualViewport.addEventListener("resize", syncViewport);
     window.visualViewport.addEventListener("scroll", syncViewport);
   }
+  vk?.addEventListener("geometrychange", syncViewport);
   window.addEventListener("resize", syncViewport);
   window.addEventListener("orientationchange", () => window.setTimeout(syncViewport, 120));
   applyViewport();
@@ -243,9 +289,23 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
         if (Math.abs(scoreA - scoreB) > 0.001) return scoreA - scoreB;
         return (topbarDefaultOrder.get(idA) ?? 999) - (topbarDefaultOrder.get(idB) ?? 999);
       });
-      const frag = document.createDocumentFragment();
-      for (const b of tbButtons) frag.appendChild(b);
-      topbarRight.appendChild(frag);
+      const currentTb = Array.from(
+        topbarRight.querySelectorAll<HTMLButtonElement>("button[data-topbar-id]")
+      );
+      let tbChanged = currentTb.length !== tbButtons.length;
+      if (!tbChanged) {
+        for (let i = 0; i < tbButtons.length; i++) {
+          if (currentTb[i] !== tbButtons[i]) {
+            tbChanged = true;
+            break;
+          }
+        }
+      }
+      if (tbChanged) {
+        const frag = document.createDocumentFragment();
+        for (const b of tbButtons) frag.appendChild(b);
+        topbarRight.appendChild(frag);
+      }
     }
   };
 
@@ -415,8 +475,12 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
     },
     hydrateFromServer,
     setKeyboardActive: (open: boolean) => {
-      topKbdBtn?.classList.toggle("active", open);
+      if (!topKbdBtn) return;
+      topKbdBtn.classList.toggle("active", open);
+      topKbdBtn.setAttribute("aria-pressed", open ? "true" : "false");
     },
+    isSoftKeyboardVisible: () => softKeyboardVisible,
+    hasSeenSoftKeyboard: () => everSawSoftKeyboard,
   };
 }
 

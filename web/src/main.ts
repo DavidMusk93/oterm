@@ -156,6 +156,7 @@ class OtermApp {
   private cacheSaveTimer: number | null = null;
   private renames = new Map<string, PendingRename>();
   private toastTimer: number | null = null;
+  private lastKbdOpenAtMs = 0;
 
   // DOM elements
   private connDot = document.getElementById("conn-dot")!;
@@ -243,6 +244,29 @@ class OtermApp {
           return true;
         }
         return false;
+      },
+      onSoftKeyboardChange: (visible) => {
+        if (!window.matchMedia("(pointer: coarse)").matches) return;
+        const warpEl = document.getElementById("warp-input") as HTMLTextAreaElement | null;
+        const helperEl = this.view?.getHelperTextarea() ?? null;
+        if (!visible) {
+          // OS dismissed the soft keyboard (e.g. Android Back / iOS Hide/Done),
+          // often WITHOUT firing blur on the focused textarea. Re-lock and clear
+          // focus so the topbar button reflects reality and the next tap opens
+          // the keyboard on the very first press.
+          if (this.view?.isMobileKeyboardOpen()) {
+            this.view.closeMobileKeyboard();
+          }
+          if (warpEl && document.activeElement === warpEl) {
+            warpEl.blur();
+          }
+          this.mobile.setKeyboardActive(false);
+        } else {
+          const active = document.activeElement;
+          if (active === warpEl || active === helperEl || this.view?.isMobileKeyboardOpen()) {
+            this.mobile.setKeyboardActive(true);
+          }
+        }
       },
     });
 
@@ -415,6 +439,15 @@ class OtermApp {
         // WebGL contexts can be dropped while backgrounded: re-acquire and
         // repaint instead of leaving a blank or DOM-rendered grid behind.
         this.view?.handleVisibility(true);
+        if (
+          window.matchMedia("(pointer: coarse)").matches &&
+          !this.mobile.isSoftKeyboardVisible()
+        ) {
+          if (this.view?.isMobileKeyboardOpen()) {
+            this.view.closeMobileKeyboard();
+          }
+          this.mobile.setKeyboardActive(false);
+        }
         if (this.authenticated && this.followingPane) {
           this.fitSessionToScreen();
         }
@@ -478,34 +511,92 @@ class OtermApp {
       this.updateRenderMode();
     });
 
-    // Top-right keyboard button:
-    // - Mobile/touch: directly summons/dismisses the soft keyboard (read/write separation).
+    // Topbar keyboard button:
+    // - Mobile/touch: directly summons/dismisses the soft keyboard (read/write separation),
+    //   using real OS soft-keyboard visibility (visualViewport / VirtualKeyboard) so
+    //   Android Back / iOS Hide never leaves the button out of sync.
     // - Desktop: toggles the touch shortcut bar.
     const topKbdBtn = document.getElementById("btn-mobile-bar")!;
+    const warpInputEl = document.getElementById("warp-input") as HTMLTextAreaElement | null;
+    if (warpInputEl) {
+      warpInputEl.addEventListener("focus", () => {
+        if (window.matchMedia("(pointer: coarse)").matches) {
+          this.mobile.setKeyboardActive(true);
+        }
+      });
+      warpInputEl.addEventListener("blur", () => {
+        if (window.matchMedia("(pointer: coarse)").matches && !this.view?.isMobileKeyboardOpen()) {
+          this.mobile.setKeyboardActive(false);
+        }
+      });
+    }
+
+    const isMobileKeyboardOpenNow = (): boolean => {
+      // 1. Authoritative physical signal: viewport shrank or VirtualKeyboard is visible.
+      if (this.mobile.isSoftKeyboardVisible()) return true;
+      // 2. Grace window right after an explicit open tap while the OS keyboard animates in.
+      const withinOpenAnim = Date.now() - this.lastKbdOpenAtMs < 450;
+      const isFocused =
+        this.effectiveRenderMode === "blocks"
+          ? !!warpInputEl && document.activeElement === warpInputEl
+          : this.view.isMobileKeyboardOpen() &&
+            document.activeElement === this.view.getHelperTextarea();
+      if (withinOpenAnim) return isFocused;
+      // 3. On phones (small screen) or any device where we have observed a soft keyboard
+      //    shrinking the viewport, a full-height viewport means the keyboard is CLOSED.
+      const isPhoneViewport = Math.min(window.screen.width, window.screen.height) <= 500;
+      if (this.mobile.hasSeenSoftKeyboard() || isPhoneViewport) {
+        return false;
+      }
+      // 4. Fallback for tablets with hardware Bluetooth keyboards where viewport never shrinks.
+      return isFocused;
+    };
+
+    // Snapshot true keyboard state on pointerdown BEFORE mobile browsers can fire blur
+    // between pointerdown/touchstart and click (prevents close-tap from immediately re-opening).
+    let kbdOpenAtPress = false;
+    let kbdPressAtMs = 0;
     topKbdBtn.addEventListener("pointerdown", (e) => {
       if (window.matchMedia("(pointer: coarse)").matches) {
+        kbdOpenAtPress = isMobileKeyboardOpenNow();
+        kbdPressAtMs = Date.now();
         e.preventDefault();
       }
     });
     topKbdBtn.addEventListener("click", () => {
       if (window.matchMedia("(pointer: coarse)").matches) {
+        const wasOpen =
+          Date.now() - kbdPressAtMs < 600 ? kbdOpenAtPress : isMobileKeyboardOpenNow();
+        kbdPressAtMs = 0;
+
         if (this.effectiveRenderMode === "blocks") {
-          const inp = document.getElementById("warp-input") as HTMLTextAreaElement | null;
-          if (!inp) return;
-          if (document.activeElement === inp) {
-            inp.blur();
+          if (!warpInputEl) return;
+          if (wasOpen) {
+            warpInputEl.blur();
             this.mobile.setKeyboardActive(false);
           } else {
-            inp.focus();
+            this.lastKbdOpenAtMs = Date.now();
+            if (document.activeElement === warpInputEl) {
+              warpInputEl.blur();
+            }
+            warpInputEl.focus({ preventScroll: true });
             this.mobile.setKeyboardActive(true);
           }
           return;
         }
-        if (this.followingPane && document.visibilityState === "visible") {
-          this.fitSessionToScreen();
+
+        if (wasOpen) {
+          this.view.closeMobileKeyboard();
+          this.mobile.setKeyboardActive(false);
+        } else {
+          this.lastKbdOpenAtMs = Date.now();
+          // Open synchronously first while user-gesture activation is fresh (critical on iOS Safari).
+          this.view.openMobileKeyboard();
+          this.mobile.setKeyboardActive(true);
+          if (this.followingPane && document.visibilityState === "visible") {
+            this.fitSessionToScreen();
+          }
         }
-        const open = this.view.toggleMobileKeyboard();
-        this.mobile.setKeyboardActive(open);
         return;
       }
       this.mobile.toggleBar();
