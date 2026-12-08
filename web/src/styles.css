@@ -494,6 +494,8 @@ html, body {
 }
 #terminal-mount .xterm .xterm-viewport {
   scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
 }
 #terminal-mount .xterm .xterm-viewport::-webkit-scrollbar {
   display: none;
@@ -626,6 +628,8 @@ html, body {
 /* Conservative Predictive Local Echo (zero-RTT feel over WAN) */
 .local-echo {
   position: absolute;
+  left: 0;
+  top: 0;
   z-index: 16;
   pointer-events: none;
   white-space: pre;
@@ -634,7 +638,7 @@ html, body {
   text-decoration: underline;
   text-decoration-color: rgba(122, 162, 247, 0.35);
   text-underline-offset: 2px;
-  will-change: left, top;
+  will-change: transform;
 }
 
 /* Native Smart Autocomplete (Ghost Text + Compact Popup) */

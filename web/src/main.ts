@@ -449,8 +449,15 @@ class OtermApp {
     // history instead of doing nothing.
     initTouchScroll({
       element: document.getElementById("terminal-wrap")!,
-      mouseMode: () =>
-        this.effectiveRenderMode === "raw" && this.view.term.modes.mouseTrackingMode !== "none",
+      mouseMode: () => {
+        if (this.effectiveRenderMode !== "raw") return false;
+        if (this.view.term.modes.mouseTrackingMode === "none") return false;
+        // Prefer 0-RTT browser-native compositor scrolling whenever xterm already
+        // has local scrollback and we are not inside a fullscreen TUI. Only forward
+        // SGR wheel reports to remote tmux when in an interactive TUI or when local
+        // scrollback is empty (e.g. reaching deeper tmux history right after attach).
+        return this.ctxAltScreen || this.view.term.buffer.active.baseY === 0;
+      },
       cellSize: () => {
         const screen = document.querySelector<HTMLElement>(".xterm-screen");
         const term = this.view.term;

@@ -2,7 +2,7 @@ import type { Terminal } from "@xterm/xterm";
 
 const SHELL_EXPIRE_MS = 1500;
 const TUI_EXPIRE_MS = 2000;
-const MIN_PREDICT_RTT_MS = 60;
+const MIN_PREDICT_RTT_MS = 25;
 const MAX_PREDICT_CHARS = 64;
 const SHELL_NAMES = new Set(["bash", "zsh", "sh", "dash", "fish", "ash", "ksh"]);
 
@@ -60,12 +60,12 @@ function charCells(cp: number): number {
   return 1;
 }
 
-/** Cells needed by `text`, or -1 when it contains something we must not predict. */
+/** Cells needed by `text` (supports single-cell ASCII and double-cell CJK), or -1 if un-predictable. */
 function predictedCells(text: string): number {
   let cells = 0;
   for (const ch of text) {
     const c = charCells(ch.codePointAt(0) ?? 0);
-    if (c !== 1) return -1;
+    if (c !== 1 && c !== 2) return -1;
     cells += c;
   }
   return cells;
@@ -360,15 +360,14 @@ export class LocalEchoOverlay {
     const theme = this.term.options.theme;
 
     this.el.textContent = this.predicted;
-    this.el.style.left = `${x}px`;
-    this.el.style.top = `${y}px`;
+    this.el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
     this.el.style.height = `${m.cellHeight}px`;
     this.el.style.lineHeight = `${m.cellHeight}px`;
     this.el.style.fontFamily = this.term.options.fontFamily || "monospace";
     this.el.style.fontSize = `${this.term.options.fontSize || 14}px`;
     const cells = predictedCells(this.predicted);
     this.el.style.whiteSpace = "pre";
-    this.el.style.maxWidth = `${Math.max(0, m.cellWidth * (cells < 0 ? 0 : cells) + 2)}px`;
+    this.el.style.maxWidth = `${Math.max(0, m.cellWidth * (cells < 0 ? 0 : cells) + 4)}px`;
     this.el.style.color = theme?.foreground || "#c0caf5";
     this.el.style.backgroundColor = theme?.background || "#131620";
     this.el.classList.remove("hidden");
