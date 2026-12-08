@@ -8,6 +8,7 @@ import {
   type ReshapeAnalysis,
   type ReshapeKind,
 } from "./reshape";
+import { analyzeContentAsync } from "./reshape_client";
 
 export interface WarpBlocksCallbacks {
   onRerunCommand: (cmd: string) => void;
@@ -348,12 +349,25 @@ export class WarpBlocksView {
           this.callbacks.onRunningChange(false);
         }
         const st = this.uiStates.get(ev.id);
-        if (st) {
-          st.analysis = analyzeContent(blk.output, blk.command);
-        }
         const refs = this.domRefs.get(ev.id);
         if (refs) {
           this.updateBlockHeaderStatus(blk, refs);
+        }
+        if (st) {
+          if (blk.output.length >= 4096) {
+            const blockId = ev.id;
+            void analyzeContentAsync(blk.output, blk.command).then((analysis) => {
+              const curBlk = this.blocks.get(blockId);
+              const curRefs = this.domRefs.get(blockId);
+              const curSt = this.uiStates.get(blockId);
+              if (curBlk && curRefs && curSt) {
+                curSt.analysis = analysis;
+                this.renderBlockBody(curBlk, curRefs, curSt);
+              }
+            });
+          } else {
+            st.analysis = analyzeContent(blk.output, blk.command);
+          }
         }
         this.dirtyBodyIds.add(ev.id);
         this.scheduleRender();
@@ -826,9 +840,31 @@ export class WarpBlocksView {
 
     refs.bodyHost.classList.remove("hidden");
     const isFinished = blk.exit_code !== undefined && blk.exit_code !== null;
-    const analysis = isFinished
-      ? (st.analysis ?? (st.analysis = analyzeContent(blk.output, blk.command)))
-      : { detectedKind: "raw" as ReshapeKind, availableKinds: ["raw" as ReshapeKind], badge: "", plain: "" };
+    let analysis: ReshapeAnalysis;
+    if (isFinished) {
+      if (st.analysis) {
+        analysis = st.analysis;
+      } else if (blk.output.length >= 4096) {
+        // Render raw immediately without stalling main thread; upgrade asynchronously from Web Worker
+        analysis = { detectedKind: "raw", availableKinds: ["raw"], badge: "", plain: "" };
+        const blockId = blk.id;
+        void analyzeContentAsync(blk.output, blk.command).then((res) => {
+          const curBlk = this.blocks.get(blockId);
+          const curRefs = this.domRefs.get(blockId);
+          const curSt = this.uiStates.get(blockId);
+          if (curBlk && curRefs && curSt && !curSt.analysis) {
+            curSt.analysis = res;
+            if (res.availableKinds.length > 1) {
+              this.renderBlockBody(curBlk, curRefs, curSt);
+            }
+          }
+        });
+      } else {
+        analysis = st.analysis = analyzeContent(blk.output, blk.command);
+      }
+    } else {
+      analysis = { detectedKind: "raw", availableKinds: ["raw"], badge: "", plain: "" };
+    }
 
     const effectiveKind: ReshapeKind =
       st.chosenKind ?? (this.autoReshape ? analysis.detectedKind : "raw");

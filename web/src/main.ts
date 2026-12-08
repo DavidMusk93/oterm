@@ -2613,6 +2613,13 @@ class OtermApp {
 const otermApp = new OtermApp();
 void otermApp.start();
 
+// Register relative-scope Service Worker for instant static asset startup
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(() => {});
+  });
+}
+
 // Opt-in debug handle for end-to-end tests (?debug): read-only inspection of
 // terminal/session state without exposing it to normal users.
 if (new URLSearchParams(location.search).has("debug")) {
