@@ -1,6 +1,7 @@
-// oterm Service Worker: instant cached static assets (JS/CSS/SVG/Worker)
-// with network-first HTML so deployments always activate cleanly.
-const CACHE_NAME = "oterm-static-v1";
+// oterm Service Worker v2: cache immutable static assets ONLY.
+// NEVER intercepts HTML navigation requests (avoids iOS Safari redirect errors
+// on /oterm -> /oterm/ 308 redirects).
+const CACHE_NAME = "oterm-static-v2";
 
 self.addEventListener("install", (event) => {
   self.skipWaiting();
@@ -25,35 +26,22 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
+  // Never intercept page navigations, API calls, or WebSocket upgrades
+  if (req.mode === "navigate") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-
-  // Never intercept API calls or WebSocket upgrades
   if (url.pathname.includes("/api/") || url.pathname.endsWith("/ws")) return;
-
-  // Network-first for HTML navigation so fresh asset version hashes load immediately
-  if (req.mode === "navigate" || url.pathname.endsWith("/") || url.pathname.endsWith(".html")) {
-    event.respondWith(
-      fetch(req)
-        .then((res) => {
-          if (res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => {});
-          }
-          return res;
-        })
-        .catch(() => caches.match(req))
-    );
+  if (url.pathname.endsWith("/") || url.pathname.endsWith(".html") || url.pathname.endsWith("/sw.js")) {
     return;
   }
 
-  // Cache-first for versioned static assets (app.js?v=..., styles.css?v=..., xterm.css, worker, svg)
+  // Cache-first only for versioned static assets (app.js?v=..., styles.css?v=..., xterm.css, worker, svg)
   if (/\.(js|css|svg|woff2?)($|\?)/.test(url.pathname + url.search)) {
     event.respondWith(
       caches.match(req).then((cached) => {
         if (cached) return cached;
         return fetch(req).then((res) => {
-          if (res.ok) {
+          if (res.ok && !res.redirected && res.type === "basic") {
             const copy = res.clone();
             caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => {});
           }

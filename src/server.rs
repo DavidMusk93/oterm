@@ -277,7 +277,7 @@ fn serve_embedded_file(path: &str) -> Response {
                     (header::CONTENT_TYPE, mime.as_ref().to_string()),
                     (
                         header::CACHE_CONTROL,
-                        if path == "index.html" {
+                        if path == "index.html" || path == "sw.js" {
                             "no-store".to_string()
                         } else {
                             "no-cache".to_string()

@@ -153,6 +153,14 @@ export function wantsWebgl(): boolean {
   } catch {
     // ignore malformed query strings
   }
+  // On mobile/touch devices (high DPR 2x–3x, frequent backgrounding/keyboard
+  // resize), xterm's WebGL2 renderer can render blank canvases; the DOM renderer
+  // is rock-solid and fast on small mobile grids (~40x30). (?gl=1 overrides.)
+  try {
+    if (window.matchMedia("(pointer: coarse)").matches) return false;
+  } catch {
+    // ignore
+  }
   try {
     if (localStorage.getItem(GL_DISABLED_KEY) === "1") return false;
   } catch {
@@ -329,15 +337,6 @@ export class OtermView {
       });
       this.term.loadAddon(webgl);
       this.webglAddon = webgl;
-      if (document.fonts && typeof document.fonts.ready?.then === "function") {
-        document.fonts.ready.then(() => {
-          try {
-            this.webglAddon?.clearTextureAtlas();
-          } catch {
-            // ignore
-          }
-        });
-      }
     } catch {
       // Canvas/GPU unavailable (blocklist, OOM): the DOM renderer stays in charge.
       this.webglAddon = null;

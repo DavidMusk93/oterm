@@ -2613,10 +2613,12 @@ class OtermApp {
 const otermApp = new OtermApp();
 void otermApp.start();
 
-// Register relative-scope Service Worker for instant static asset startup
+// Register relative-scope Service Worker for static asset caching (never intercepts navigation)
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(() => {});
+    navigator.serviceWorker
+      .register("./sw.js", { scope: "./", updateViaCache: "none" })
+      .catch(() => {});
   });
 }
 
