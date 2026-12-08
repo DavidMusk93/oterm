@@ -13,6 +13,12 @@ import {
 import { OtermView } from "./terminal";
 import { WarpBlocksView } from "./blocks_view";
 import { WarpInputBar } from "./input_bar";
+import {
+  analyzeContent,
+  renderReshapedContent,
+  reshapeKindLabel,
+  type ReshapeKind,
+} from "./reshape";
 import { copyTextToClipboard } from "./clipboard";
 import { initMobileSupport, initTouchScroll, type MobileController } from "./mobile";
 import { AutocompleteController } from "./autocomplete";
@@ -37,6 +43,8 @@ const PENDING_INPUT_MAX_AGE_MS = 10_000;
 const INPUT_BATCH_MS = 12;
 const INPUT_CONTROL_RE = /[\x00-\x1f\x7f]/;
 const ACTIVE_SESSION_STORAGE_KEY = "oterm_active_session";
+const RENDER_MODE_STORAGE_KEY = "oterm_render_mode";
+const AUTO_RESHAPE_STORAGE_KEY = "oterm_auto_reshape";
 /// Mirrors `MAX_SESSION_NAME_CHARS` on the server; the server still truncates and
 /// the canonical name from its response wins.
 const RENAME_MAX_CHARS = 48;
@@ -93,7 +101,8 @@ class OtermApp {
   private mobile!: MobileController;
   private autocomplete!: AutocompleteController;
   private localEcho!: LocalEchoOverlay;
-  private userRenderMode: "auto" | "raw" = "auto";
+  private userRenderMode: "blocks" | "raw" =
+    localStorage.getItem(RENDER_MODE_STORAGE_KEY) === "blocks" ? "blocks" : "raw";
   private effectiveRenderMode: "blocks" | "raw" = "raw";
   private osc133Active = false;
   private ctxAltScreen = false;
@@ -190,6 +199,8 @@ class OtermApp {
   private ctxBranch = document.getElementById("ctx-branch")!;
   private ctxProc = document.getElementById("ctx-proc")!;
   private btnCopyBlock = document.getElementById("btn-copy-block")!;
+  private btnReshapeLast = document.getElementById("btn-reshape-last")!;
+  private btnWarpReshapeToggle = document.getElementById("btn-warp-reshape-toggle")!;
   private btnSelectCopy = document.getElementById("btn-select-copy")!;
   private btnCopySelection = document.getElementById("btn-copy-selection")!;
   private copyOverlay = document.getElementById("copy-overlay")!;
@@ -197,6 +208,14 @@ class OtermApp {
   private copyBtnSelected = document.getElementById("copy-btn-selected")!;
   private copyBtnAll = document.getElementById("copy-btn-all")!;
   private copyBtnClose = document.getElementById("copy-btn-close")!;
+  private reshapeOverlay = document.getElementById("reshape-overlay")!;
+  private reshapeSheetCmd = document.getElementById("reshape-sheet-cmd")!;
+  private reshapeSheetBadge = document.getElementById("reshape-sheet-badge")!;
+  private reshapeSheetTabs = document.getElementById("reshape-sheet-tabs")!;
+  private reshapeSheetBody = document.getElementById("reshape-sheet-body")!;
+  private reshapeBtnCopy = document.getElementById("reshape-btn-copy")!;
+  private reshapeBtnClose = document.getElementById("reshape-btn-close")!;
+  private reshapeCurrentPlain = "";
 
   private authOverlay = document.getElementById("auth-overlay")!;
   private authTitle = document.getElementById("auth-title")!;
@@ -216,7 +235,18 @@ class OtermApp {
 
   public async start(): Promise<void> {
     this.mobile = initMobileSupport({
-      onSendInput: (data) => this.sendInput(data),
+      onSendInput: (data) => {
+        // Route mobile accessory bar Tab / Right / Esc to active Autocomplete first
+        if (this.effectiveRenderMode === "blocks") {
+          if (data === "\t" && this.warpInput?.tryAcceptSelected()) return;
+          if (data === "\x1b" && this.warpInput?.tryDismissCompletions()) return;
+        } else {
+          if (data === "\t" && this.autocomplete?.tryAcceptSelected()) return;
+          if (data === "\x1b[C" && this.autocomplete?.tryAcceptGhost()) return;
+          if (data === "\x1b" && this.autocomplete?.tryDismiss()) return;
+        }
+        this.sendInput(data);
+      },
       onPaste: () => {
         if (this.effectiveRenderMode === "blocks") {
           navigator.clipboard?.readText().then((text) => {
@@ -294,7 +324,6 @@ class OtermApp {
       onAck: (endSeq, byteCount) => {
         if (this.activeSessionId) {
           this.lastSeqBySession.set(this.activeSessionId, endSeq);
-          this.scheduleCacheSave();
         }
         this.queueAck(endSeq, byteCount);
       },
@@ -304,9 +333,6 @@ class OtermApp {
         if (!state.atBottom) {
           this.stickyLinesText.textContent = `↑ ${state.linesAbove} lines above`;
         }
-        // Scrolling changes what the cache should restore (reading position), and
-        // it produces no ACKs, so it needs its own (debounced) save trigger.
-        this.scheduleCacheSave();
       },
       transformStickyModifiers: (data) => this.mobile.transformInput(data),
       onKeyDown: (ev) => (this.autocomplete ? this.autocomplete.handleKeyDown(ev) : true),
@@ -340,10 +366,30 @@ class OtermApp {
         onRerunCommand: (cmd) => {
           this.submitWarpCommand(cmd);
         },
+        onEditCommand: (cmd) => {
+          this.warpInput.setDraft(cmd, true);
+        },
+        onInterrupt: () => {
+          this.sendInput("\x03");
+        },
+        onSwitchToLineMode: () => {
+          this.setUserRenderMode("raw", true);
+        },
         onCopySuccess: (label) => this.toast(label),
         onRunningChange: (running) => this.warpInput?.setRunning(running),
       }
     );
+    const savedAutoReshape = localStorage.getItem(AUTO_RESHAPE_STORAGE_KEY) !== "0";
+    this.warpBlocks.setAutoReshape(savedAutoReshape);
+    this.btnWarpReshapeToggle.classList.toggle("active", savedAutoReshape);
+    this.btnWarpReshapeToggle.addEventListener("click", () => {
+      const next = !this.warpBlocks.isAutoReshape();
+      this.warpBlocks.setAutoReshape(next);
+      this.btnWarpReshapeToggle.classList.toggle("active", next);
+      localStorage.setItem(AUTO_RESHAPE_STORAGE_KEY, next ? "1" : "0");
+      this.toast(next ? "Auto Content Reshape ON" : "Auto Content Reshape OFF");
+    });
+
     this.warpInput = new WarpInputBar(
       document.getElementById("warp-input-bar")!,
       document.getElementById("warp-input") as HTMLTextAreaElement,
@@ -354,6 +400,15 @@ class OtermApp {
       {
         onSubmitCommand: (cmd) => this.submitWarpCommand(cmd),
         onSendRaw: (data) => this.sendInput(data),
+        onRequestComplete: (seq, line) => {
+          if (this.ws && this.ws.readyState === WebSocket.OPEN && this.activeSessionId) {
+            this.ws.send(encodeCompleteReq(seq, line));
+          }
+        },
+        onClearView: () => {
+          this.warpBlocks.clearVisible();
+          this.toast("Cleared block view");
+        },
       }
     );
     this.localEcho = new LocalEchoOverlay(
@@ -398,10 +453,11 @@ class OtermApp {
         const r = screen.getBoundingClientRect();
         return { width: r.width / term.cols, height: r.height / term.rows };
       },
-      onWheel: (up, col, row) => {
-        // SGR mouse wheel reports (button 64 = up, 65 = down); same path a
-        // trackpad/wheel takes, which tmux maps to WheelUpPane/WheelDownPane.
-        this.sendInput(`\x1b[<${up ? 64 : 65};${col};${row}M`);
+      onWheel: (up, col, row, count = 1) => {
+        // SGR mouse wheel reports (button 64 = up, 65 = down); batch multiple
+        // lines from a single touchmove frame into one WebSocket frame.
+        const rep = `\x1b[<${up ? 64 : 65};${col};${row}M`;
+        this.sendInput(count > 1 ? rep.repeat(count) : rep);
       },
     });
 
@@ -491,24 +547,16 @@ class OtermApp {
     this.btnAcToggle.classList.toggle("active", this.autocomplete.isEnabled());
     this.btnAcToggle.addEventListener("click", () => {
       const enabled = this.autocomplete.toggle();
+      this.warpInput?.setAutocompleteEnabled(enabled);
       this.btnAcToggle.classList.toggle("active", enabled);
-      this.view.focus();
+      if (this.effectiveRenderMode === "raw") {
+        this.view.focus();
+      }
     });
 
-    // Render mode toggle (Warp Blocks <-> Raw Terminal)
+    // Render mode toggle (Line Mode <-> Block Mode)
     this.btnRenderMode.addEventListener("click", () => {
-      if (this.userRenderMode === "auto") {
-        this.userRenderMode = "raw";
-        this.toast("Switched to Raw Terminal");
-      } else {
-        this.userRenderMode = "auto";
-        if (!this.osc133Active) {
-          this.toast("Block Mode needs a new session (OSC 133)");
-        } else {
-          this.toast("Switched to Warp Blocks");
-        }
-      }
-      this.updateRenderMode();
+      this.toggleUserRenderMode();
     });
 
     // Topbar keyboard button:
@@ -529,38 +577,50 @@ class OtermApp {
           this.mobile.setKeyboardActive(false);
         }
       });
+      // Direct-tap recovery: if OS dismissed the keyboard without firing blur,
+      // activeElement stays on warpInputEl and a bare tap won't re-summon the OS
+      // keyboard. Reset focus synchronously on touch so 1 tap always opens it.
+      warpInputEl.addEventListener("pointerdown", (e) => {
+        if (
+          e.pointerType === "touch" &&
+          document.activeElement === warpInputEl &&
+          !this.mobile.isSoftKeyboardVisible()
+        ) {
+          warpInputEl.blur();
+          warpInputEl.focus({ preventScroll: true });
+        }
+      });
     }
 
     const isMobileKeyboardOpenNow = (): boolean => {
       // 1. Authoritative physical signal: viewport shrank or VirtualKeyboard is visible.
       if (this.mobile.isSoftKeyboardVisible()) return true;
-      // 2. Grace window right after an explicit open tap while the OS keyboard animates in.
-      const withinOpenAnim = Date.now() - this.lastKbdOpenAtMs < 450;
-      const isFocused =
-        this.effectiveRenderMode === "blocks"
-          ? !!warpInputEl && document.activeElement === warpInputEl
-          : this.view.isMobileKeyboardOpen() &&
-            document.activeElement === this.view.getHelperTextarea();
-      if (withinOpenAnim) return isFocused;
-      // 3. On phones (small screen) or any device where we have observed a soft keyboard
-      //    shrinking the viewport, a full-height viewport means the keyboard is CLOSED.
-      const isPhoneViewport = Math.min(window.screen.width, window.screen.height) <= 500;
-      if (this.mobile.hasSeenSoftKeyboard() || isPhoneViewport) {
+      // 2. If this device has previously shrunk the viewport when opening a soft
+      //    keyboard, a full-height viewport means the keyboard is CLOSED.
+      if (this.mobile.hasSeenSoftKeyboard()) {
         return false;
       }
-      // 4. Fallback for tablets with hardware Bluetooth keyboards where viewport never shrinks.
-      return isFocused;
+      // 3. Fallback before first observed viewport shrink (or floating keyboard /
+      //    hardware Bluetooth keyboard): trust active focus state on the active surface.
+      return this.effectiveRenderMode === "blocks"
+        ? !!warpInputEl && document.activeElement === warpInputEl
+        : this.view.isMobileKeyboardOpen() &&
+            document.activeElement === this.view.getHelperTextarea();
     };
 
     // Snapshot true keyboard state on pointerdown BEFORE mobile browsers can fire blur
-    // between pointerdown/touchstart and click (prevents close-tap from immediately re-opening).
+    // between pointerdown and click. Only call e.preventDefault() when the keyboard is
+    // currently OPEN (to prevent premature blur); when CLOSED, leave pointerdown untouched
+    // so iOS Safari / Android WebView preserves clean user-gesture activation for focus().
     let kbdOpenAtPress = false;
     let kbdPressAtMs = 0;
     topKbdBtn.addEventListener("pointerdown", (e) => {
       if (window.matchMedia("(pointer: coarse)").matches) {
         kbdOpenAtPress = isMobileKeyboardOpenNow();
         kbdPressAtMs = Date.now();
-        e.preventDefault();
+        if (kbdOpenAtPress) {
+          e.preventDefault();
+        }
       }
     });
     topKbdBtn.addEventListener("click", () => {
@@ -630,6 +690,9 @@ class OtermApp {
       this.view.jumpNextCommand();
       this.view.focus();
     });
+    this.btnReshapeLast.addEventListener("click", () => {
+      this.openReshapeSheet();
+    });
     this.btnCopyBlock.addEventListener("click", async () => {
       const ok = await this.view.copyLastBlock();
       if (ok) {
@@ -664,10 +727,21 @@ class OtermApp {
     document.addEventListener(
       "keydown",
       (ev) => {
+        if (ev.key === "Escape" && !this.reshapeOverlay.classList.contains("hidden")) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this.closeReshapeSheet();
+          return;
+        }
         if (ev.key === "Escape" && this.sheetOpen) {
           ev.preventDefault();
           ev.stopPropagation();
           this.closeSessionSheet();
+          return;
+        }
+        if (ev.altKey && !ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === "b") {
+          ev.preventDefault();
+          this.toggleUserRenderMode();
         }
       },
       true
@@ -680,7 +754,9 @@ class OtermApp {
     //   explicitly via the sticky ⌨ button on the bottom shortcut bar.
     const termWrapEl = document.getElementById("terminal-wrap")!;
     const isInteractiveTarget = (target: HTMLElement | null) =>
-      !!target?.closest(".sticky-pill, .copy-sel-fab, .warp-latest-btn, .warp-input-bar, button, textarea, input");
+      !!target?.closest(
+        ".sticky-pill, .copy-sel-fab, .warp-latest-btn, .warp-input-bar, .ac-popup, .ac-item, .warp-ac-popup, button, textarea, input"
+      );
 
     termWrapEl.addEventListener(
       "pointerdown",
@@ -756,55 +832,54 @@ class OtermApp {
       if (ok) closeCopySheet();
     });
 
-    // Search bar
+    // On-demand Content Reshape Sheet (usable directly from Line Mode)
+    this.reshapeBtnClose.addEventListener("click", () => this.closeReshapeSheet());
+    this.reshapeOverlay.addEventListener("click", (e) => {
+      if (e.target === this.reshapeOverlay) this.closeReshapeSheet();
+    });
+    this.reshapeBtnCopy.addEventListener("click", async () => {
+      if (!this.reshapeCurrentPlain) return;
+      const ok = await copyTextToClipboard(this.reshapeCurrentPlain);
+      this.toast(ok ? "Copied output" : "Copy failed");
+    });
+
+    // Search bar (works in both Line Mode and Block Mode)
     document.getElementById("btn-search")!.addEventListener("click", () => this.openSearch());
     const btnRegex = document.getElementById("search-regex")!;
     const btnCase = document.getElementById("search-case")!;
+    const runSearch = (dir: 1 | -1) => {
+      const q = this.searchInput.value;
+      const opts = { regex: this.searchRegex, caseSensitive: this.searchCase };
+      if (this.effectiveRenderMode === "blocks") {
+        const res = this.warpBlocks.search(q, opts, dir);
+        if (q.trim() && res.total === 0) {
+          this.toast("No matching blocks");
+        }
+      } else if (dir === 1) {
+        this.view.searchNext(q, opts);
+      } else {
+        this.view.searchPrev(q, opts);
+      }
+    };
     btnRegex.addEventListener("click", () => {
       this.searchRegex = !this.searchRegex;
       btnRegex.classList.toggle("active", this.searchRegex);
-      this.view.searchNext(this.searchInput.value, {
-        regex: this.searchRegex,
-        caseSensitive: this.searchCase,
-      });
+      runSearch(1);
     });
     btnCase.addEventListener("click", () => {
       this.searchCase = !this.searchCase;
       btnCase.classList.toggle("active", this.searchCase);
-      this.view.searchNext(this.searchInput.value, {
-        regex: this.searchRegex,
-        caseSensitive: this.searchCase,
-      });
+      runSearch(1);
     });
-    document.getElementById("search-next")!.addEventListener("click", () => {
-      this.view.searchNext(this.searchInput.value, {
-        regex: this.searchRegex,
-        caseSensitive: this.searchCase,
-      });
-    });
-    document.getElementById("search-prev")!.addEventListener("click", () => {
-      this.view.searchPrev(this.searchInput.value, {
-        regex: this.searchRegex,
-        caseSensitive: this.searchCase,
-      });
-    });
+    document.getElementById("search-next")!.addEventListener("click", () => runSearch(1));
+    document.getElementById("search-prev")!.addEventListener("click", () => runSearch(-1));
     document.getElementById("search-close")!.addEventListener("click", () => this.closeSearch());
     this.searchInput.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         this.closeSearch();
       } else if (e.key === "Enter") {
         e.preventDefault();
-        if (e.shiftKey) {
-          this.view.searchPrev(this.searchInput.value, {
-            regex: this.searchRegex,
-            caseSensitive: this.searchCase,
-          });
-        } else {
-          this.view.searchNext(this.searchInput.value, {
-            regex: this.searchRegex,
-            caseSensitive: this.searchCase,
-          });
-        }
+        runSearch(e.shiftKey ? -1 : 1);
       }
     });
 
@@ -864,6 +939,10 @@ class OtermApp {
   private bindActivityListeners(): void {
     const onUserEvent = (ev: Event) => {
       if (!this.authenticated) return;
+      // Fast-path throttle check BEFORE any DOM traversal (.closest) on 120Hz pointermove/wheel
+      if (this.activityFlushTimer !== null && Date.now() - this.lastTouchSentAtMs < ACTIVITY_THROTTLE_MS) {
+        return;
+      }
       const target = ev.target instanceof Element ? ev.target : null;
       if (target?.closest("#btn-lock, #auth-overlay")) return;
       this.recordUserActivity(false);
@@ -921,7 +1000,69 @@ class OtermApp {
   private closeSearch(): void {
     this.searchBar.classList.add("hidden");
     this.view.clearSearch();
-    this.view.focus();
+    this.warpBlocks?.clearSearch();
+    if (this.effectiveRenderMode === "blocks") {
+      if (!window.matchMedia("(pointer: coarse)").matches) {
+        this.warpInput?.focus();
+      }
+    } else {
+      this.view.focus();
+    }
+  }
+
+  private openReshapeSheet(): void {
+    const lastBlk = this.warpBlocks?.getLastBlock();
+    const useBlock = lastBlk && lastBlk.output.trim().length > 0;
+    const raw = useBlock ? lastBlk.output : this.view.extractPlainText(250);
+    const cmd = useBlock ? lastBlk.command : "";
+
+    if (!raw || !raw.trim()) {
+      this.toast("No terminal output to reshape yet");
+      return;
+    }
+
+    const analysis = analyzeContent(raw, cmd);
+    this.reshapeCurrentPlain = analysis.plain;
+    this.reshapeSheetCmd.textContent = cmd ? `$ ${cmd}` : "Current terminal output";
+    if (analysis.badge) {
+      this.reshapeSheetBadge.textContent = `✦ ${analysis.badge}`;
+      this.reshapeSheetBadge.classList.remove("hidden");
+    } else {
+      this.reshapeSheetBadge.classList.add("hidden");
+    }
+
+    let currentKind: ReshapeKind = analysis.detectedKind;
+    const renderSheet = () => {
+      this.reshapeSheetTabs.replaceChildren();
+      for (const kind of analysis.availableKinds) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `rs-tab-btn${kind === currentKind ? " active" : ""}`;
+        btn.textContent = reshapeKindLabel(kind);
+        btn.addEventListener("click", () => {
+          currentKind = kind;
+          renderSheet();
+        });
+        this.reshapeSheetTabs.appendChild(btn);
+      }
+      const rendered = renderReshapedContent(raw, analysis, currentKind, {
+        wrap: true,
+        onCopyFeedback: (label) => this.toast(label),
+      });
+      this.reshapeSheetBody.replaceChildren(rendered);
+    };
+
+    renderSheet();
+    this.reshapeOverlay.classList.remove("hidden");
+    this.reshapeOverlay.setAttribute("aria-hidden", "false");
+  }
+
+  private closeReshapeSheet(): void {
+    this.reshapeOverlay.classList.add("hidden");
+    this.reshapeOverlay.setAttribute("aria-hidden", "true");
+    if (this.effectiveRenderMode === "raw") {
+      this.view.focus();
+    }
   }
 
   private async checkAuthStatus(): Promise<void> {
@@ -1857,7 +1998,11 @@ class OtermApp {
           break;
         }
         case "complete_res":
-          this.autocomplete.onResponse(frame.seq, frame.items);
+          if (this.effectiveRenderMode === "blocks") {
+            this.warpInput.onCompleteResponse(frame.seq, frame.items);
+          } else {
+            this.autocomplete.onResponse(frame.seq, frame.items);
+          }
           break;
         case "context": {
           if (this.attachedSessionId !== this.activeSessionId) break;
@@ -1903,12 +2048,29 @@ class OtermApp {
         }
         case "block_event": {
           if (this.attachedSessionId !== this.activeSessionId) break;
+          const prevOsc = this.osc133Active;
           this.osc133Active = true;
           this.warpBlocks?.applyEvent(frame.event);
           if (frame.event.kind === "prompt_ready") {
             this.warpInput?.setContext(frame.event.cwd, this.lastCtx.branch || undefined);
+            if (this.ctxAltScreen) {
+              this.ctxAltScreen = false;
+              this.updateRenderMode();
+            }
+          } else if (frame.event.kind === "tui_detected") {
+            // Instant 0ms handoff to Line/TUI Mode when an Agent CLI or TUI starts
+            if (!this.ctxAltScreen) {
+              this.ctxAltScreen = true;
+              this.updateRenderMode();
+            }
+          } else if (frame.event.kind === "block_finish") {
+            if (this.ctxAltScreen) {
+              this.ctxAltScreen = false;
+              this.updateRenderMode();
+            }
+          } else if (!prevOsc) {
+            this.updateRenderMode();
           }
-          this.updateRenderMode();
           break;
         }
         case "session": {
@@ -2130,39 +2292,92 @@ class OtermApp {
     this.sendInput(cmd + "\r");
   }
 
+  private setUserRenderMode(mode: "blocks" | "raw", announce = false): void {
+    this.userRenderMode = mode;
+    try {
+      localStorage.setItem(RENDER_MODE_STORAGE_KEY, mode);
+    } catch {
+      // ignore
+    }
+    if (announce) {
+      if (mode === "raw") {
+        this.toast("Line Mode");
+      } else if (!this.osc133Active) {
+        this.toast("Block Mode needs a new session (OSC 133)");
+      } else {
+        this.toast("Block Mode · Content Reshape");
+      }
+    }
+    this.updateRenderMode();
+  }
+
+  private toggleUserRenderMode(): void {
+    this.setUserRenderMode(this.userRenderMode === "blocks" ? "raw" : "blocks", true);
+  }
+
   private updateRenderMode(): void {
     const wantBlocks =
-      this.userRenderMode === "auto" &&
+      this.userRenderMode === "blocks" &&
       this.osc133Active &&
       !this.ctxAltScreen &&
       this.ctxEchoEnabled;
     const next: "blocks" | "raw" = wantBlocks ? "blocks" : "raw";
     const changed = next !== this.effectiveRenderMode;
-    this.effectiveRenderMode = next;
-
-    this.warpViewEl.classList.toggle("hidden", next !== "blocks");
-    this.terminalMountEl.classList.toggle("hidden", next === "blocks");
+    const isCoarse = window.matchMedia("(pointer: coarse)").matches;
     const isMobileTui =
       next === "raw" &&
       window.matchMedia("(max-width: 640px)").matches &&
       (this.ctxAltScreen || !this.ctxEchoEnabled || (this.lastCtx.proc !== "" && !isInteractiveShell(this.lastCtx.proc)));
     const hideCtxBar = next === "blocks" || isMobileTui;
+    const nextBtnText =
+      next === "blocks"
+        ? "Blocks"
+        : this.userRenderMode === "blocks" && this.osc133Active && (this.ctxAltScreen || !this.ctxEchoEnabled)
+          ? "TUI"
+          : "Line";
+
     const ctxChanged = this.contextBarEl.classList.contains("hidden") !== hideCtxBar;
+    const btnChanged = this.btnRenderMode.textContent !== nextBtnText;
+    // Short-circuit when nothing changed to avoid redundant DOM mutations
+    if (!changed && !ctxChanged && !btnChanged) {
+      return;
+    }
+
+    this.effectiveRenderMode = next;
+
+    // Reconcile mobile keyboard state BEFORE hiding the previous surface via display:none,
+    // otherwise mobile browsers fail to fire blur on the hidden textarea and leave keyboard
+    // state permanently desynced.
+    if (changed && isCoarse) {
+      const warpEl = document.getElementById("warp-input") as HTMLTextAreaElement | null;
+      if (next === "blocks") {
+        if (this.view.isMobileKeyboardOpen()) {
+          this.view.closeMobileKeyboard();
+        }
+        this.mobile.setKeyboardActive(false);
+      } else {
+        if (warpEl && document.activeElement === warpEl) {
+          warpEl.blur();
+        }
+        this.mobile.setKeyboardActive(false);
+      }
+    }
+
+    this.warpViewEl.classList.toggle("hidden", next !== "blocks");
+    this.terminalMountEl.classList.toggle("hidden", next === "blocks");
     this.contextBarEl.classList.toggle("hidden", hideCtxBar);
     if (next === "blocks") {
       this.stickyPill.classList.add("hidden");
     }
 
     this.btnRenderMode.classList.toggle("active", next === "blocks");
-    if (next === "blocks") {
-      this.btnRenderMode.textContent = "Blocks";
-      this.btnRenderMode.title = "Warp Block Mode active (click for Raw Terminal)";
-    } else if (this.userRenderMode === "auto" && this.osc133Active && (this.ctxAltScreen || !this.ctxEchoEnabled)) {
-      this.btnRenderMode.textContent = "TUI";
-      this.btnRenderMode.title = "Auto-switched to Raw Terminal for interactive TUI";
+    this.btnRenderMode.textContent = nextBtnText;
+    if (nextBtnText === "Blocks") {
+      this.btnRenderMode.title = "Block Mode active (click or Alt+B for Line Mode)";
+    } else if (nextBtnText === "TUI") {
+      this.btnRenderMode.title = "Auto-switched to Line Mode for interactive TUI";
     } else {
-      this.btnRenderMode.textContent = "Raw";
-      this.btnRenderMode.title = "Raw Terminal (click for Warp Block Mode)";
+      this.btnRenderMode.title = "Line Mode (click or Alt+B for Block Mode)";
     }
 
     if (changed || ctxChanged) {
@@ -2173,6 +2388,9 @@ class OtermApp {
         });
       } else {
         this.warpBlocks?.scrollToBottom();
+        if (changed && !isCoarse) {
+          this.warpInput?.focus();
+        }
       }
     }
   }

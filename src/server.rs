@@ -972,7 +972,6 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                             }
                             Ok(ClientFrame::CmdRecord(req)) => {
                                 if let Some(guard) = &attached {
-                                    guard.session.invalidate_context_cache();
                                     let sess = Arc::clone(&guard.session);
                                     let engine = Arc::clone(&state.completer);
                                     let cmd = req.cmd;

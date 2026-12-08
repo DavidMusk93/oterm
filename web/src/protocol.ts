@@ -79,7 +79,8 @@ export type BlockEvent =
   | { kind: "prompt_ready"; cwd: string }
   | { kind: "block_start"; block: WarpBlock }
   | { kind: "block_append"; id: number; chunk: string; truncated: boolean }
-  | { kind: "block_finish"; id: number; exit_code: number; finished_at_ms: number };
+  | { kind: "block_finish"; id: number; exit_code: number; finished_at_ms: number }
+  | { kind: "tui_detected"; id: number };
 
 export type ServerFrame =
   | { type: "output"; endSeq: bigint; data: Uint8Array }

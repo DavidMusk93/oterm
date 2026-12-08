@@ -120,39 +120,80 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
   let softKeyboardVisible = false;
   let everSawSoftKeyboard = false;
   let syncRaf: number | null = null;
-  const KB_OPEN_THRESHOLD = 130;
-  const KB_CLOSE_THRESHOLD = 80;
+  let focusOutRecalTimer: number | null = null;
   const vk = (navigator as Navigator & {
     virtualKeyboard?: EventTarget & { boundingRect?: DOMRectReadOnly };
   }).virtualKeyboard;
 
+  const isAnyEditableFocused = (): boolean => {
+    const ae = document.activeElement as HTMLElement | null;
+    if (!ae) return false;
+    if (ae.isContentEditable) return true;
+    if (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA") {
+      const inp = ae as HTMLInputElement | HTMLTextAreaElement;
+      if (inp.readOnly || inp.disabled || inp.inputMode === "none") return false;
+      return true;
+    }
+    return false;
+  };
+
   const updateSoftKeyboardState = (w: number, h: number) => {
+    const winH = Math.round(window.innerHeight);
+    const vkRectH = Math.round(vk?.boundingRect?.height ?? 0);
+    const editableFocused = isAnyEditableFocused();
+
     // Track the un-shrunk baseline height per orientation so we detect soft
     // keyboards accurately on BOTH iOS Safari (visualViewport shrinks while
     // innerHeight stays full) and Android Chrome with
     // interactive-widget=resizes-content (both shrink together).
     if (baselineW === 0 || Math.abs(w - baselineW) > 40) {
       baselineW = w;
-      baselineH = Math.max(h, Math.round(window.innerHeight));
+      baselineH = Math.max(h, winH);
     } else {
-      const candidateMax = Math.max(h, Math.round(window.innerHeight));
+      const candidateMax = Math.max(h, winH);
       if (candidateMax > baselineH) {
+        baselineH = candidateMax;
+      } else if (!editableFocused && vkRectH === 0 && Math.abs(h - winH) <= 24) {
+        // Browser chrome (address bar / bottom toolbar) reappearing after scroll
+        // can reduce innerHeight by 60–120px. When no editable input is focused
+        // and VirtualKeyboard reports 0, recalibrate baselineH downward so
+        // softKeyboardVisible can NEVER wedge at `true`.
         baselineH = candidateMax;
       }
     }
-    const vkRectH = Math.round(vk?.boundingRect?.height ?? 0);
+
     const vvShrink = Math.max(0, baselineH - h);
     const kbHeight = Math.max(vkRectH, vvShrink);
+    const openThreshold = Math.max(140, Math.round(baselineH * 0.2));
+    const closeThreshold = Math.max(90, Math.round(baselineH * 0.13));
 
-    if (!softKeyboardVisible && kbHeight >= KB_OPEN_THRESHOLD) {
+    if (!softKeyboardVisible && kbHeight >= openThreshold) {
       softKeyboardVisible = true;
       everSawSoftKeyboard = true;
       onSoftKeyboardChange?.(true);
-    } else if (softKeyboardVisible && kbHeight <= KB_CLOSE_THRESHOLD) {
+    } else if (softKeyboardVisible && kbHeight <= closeThreshold) {
       softKeyboardVisible = false;
       onSoftKeyboardChange?.(false);
     }
   };
+
+  // Safety net: if all editable inputs lose focus and the viewport doesn't
+  // fire a resize event (or browser chrome shifted baselineH), reconcile after
+  // keyboard-close animation settles so state never wedges.
+  document.addEventListener("focusout", () => {
+    if (focusOutRecalTimer !== null) window.clearTimeout(focusOutRecalTimer);
+    focusOutRecalTimer = window.setTimeout(() => {
+      focusOutRecalTimer = null;
+      if (!isAnyEditableFocused()) {
+        const vv = window.visualViewport;
+        const h = Math.round(vv ? vv.height : window.innerHeight);
+        const w = Math.round(vv ? vv.width : window.innerWidth);
+        if (h >= 100 && w >= 100) {
+          updateSoftKeyboardState(w, h);
+        }
+      }
+    }, 380);
+  });
 
   const applyViewport = () => {
     const vv = window.visualViewport;
@@ -506,7 +547,7 @@ export interface TouchScrollOptions {
   /** Cell geometry of the grid inside `element`. */
   cellSize: () => { width: number; height: number };
   /** Sends one wheel report: `up` = earlier lines. */
-  onWheel: (up: boolean, col: number, row: number) => void;
+  onWheel: (up: boolean, col: number, row: number, count?: number) => void;
 }
 
 export function initTouchScroll(opts: TouchScrollOptions): () => void {
@@ -514,59 +555,129 @@ export function initTouchScroll(opts: TouchScrollOptions): () => void {
   const DRAG_START_PX = 10;
   let startY = 0;
   let lastY = 0;
+  let lastMoveTs = 0;
+  let velocity = 0; // px per ms
   let dragging = false;
   let acc = 0;
+  let cachedCell = { width: 0, height: 0 };
+  let cachedRect: DOMRect | null = null;
+  let lastCol = 1;
+  let lastRow = 1;
+  let momentumRaf: number | null = null;
+
+  const cancelMomentum = () => {
+    if (momentumRaf !== null) {
+      window.cancelAnimationFrame(momentumRaf);
+      momentumRaf = null;
+    }
+  };
+
+  const emitLines = (up: boolean, count: number, col: number, row: number) => {
+    if (count <= 0) return;
+    opts.onWheel(up, col, row, count);
+  };
+
+  const startMomentum = () => {
+    cancelMomentum();
+    if (!opts.mouseMode() || cachedCell.height <= 0) return;
+    const step = Math.max(10, cachedCell.height);
+    let vel = Math.max(-3.5, Math.min(3.5, velocity));
+    if (Math.abs(vel) < 0.25) return;
+    let mAcc = 0;
+    let prevTs = performance.now();
+    const tick = (now: number) => {
+      const dt = Math.min(32, Math.max(1, now - prevTs));
+      prevTs = now;
+      mAcc += vel * dt;
+      // Exponential friction (~0.92 per 16ms frame)
+      vel *= Math.pow(0.92, dt / 16);
+      const lines = Math.trunc(Math.abs(mAcc) / step);
+      if (lines > 0) {
+        const up = mAcc > 0;
+        mAcc -= (up ? 1 : -1) * lines * step;
+        emitLines(up, Math.min(lines, 12), lastCol, lastRow);
+      }
+      if (Math.abs(vel) >= 0.06 && opts.mouseMode()) {
+        momentumRaf = window.requestAnimationFrame(tick);
+      } else {
+        momentumRaf = null;
+      }
+    };
+    momentumRaf = window.requestAnimationFrame(tick);
+  };
 
   const stop = (ev: TouchEvent) => {
-    if (dragging) {
+    const wasDragging = dragging;
+    if (wasDragging) {
       // A drag is not a tap: never let it reach xterm's click handling.
       ev.preventDefault();
       ev.stopPropagation();
     }
     dragging = false;
     acc = 0;
+    if (wasDragging && performance.now() - lastMoveTs < 90) {
+      startMomentum();
+    }
   };
 
   const onStart = (ev: TouchEvent) => {
+    cancelMomentum();
     if (ev.touches.length !== 1) {
       dragging = false;
       return;
     }
     const target = ev.target as HTMLElement | null;
-    if (target?.closest(".sticky-pill, .warp-latest-btn, .warp-input-bar, button, textarea, input")) {
+    if (target?.closest(".sticky-pill, .warp-latest-btn, .warp-input-bar, .warp-view, .ac-popup, button, textarea, input")) {
       dragging = false;
       return;
     }
     startY = lastY = ev.touches[0].clientY;
+    lastMoveTs = performance.now();
+    velocity = 0;
     dragging = false;
     acc = 0;
+    // Cache layout geometry once on touchstart — zero DOM reads during touchmove!
+    if (opts.mouseMode()) {
+      cachedCell = opts.cellSize();
+      cachedRect = element.getBoundingClientRect();
+    } else {
+      cachedRect = null;
+    }
   };
 
   const onMove = (ev: TouchEvent) => {
     if (ev.touches.length !== 1) return;
     if (!opts.mouseMode()) return; // DOM-owned scrollback: let xterm handle it
-    const y = ev.touches[0].clientY;
+    const t = ev.touches[0];
+    const y = t.clientY;
     const dyTotal = y - startY;
     if (!dragging) {
       if (Math.abs(dyTotal) < DRAG_START_PX) return;
       dragging = true;
+      if (!cachedRect || cachedCell.height <= 0) {
+        cachedCell = opts.cellSize();
+        cachedRect = element.getBoundingClientRect();
+      }
     }
     ev.preventDefault();
+    const now = performance.now();
     const dy = y - lastY;
+    const dt = Math.max(1, now - lastMoveTs);
+    velocity = velocity * 0.4 + (dy / dt) * 0.6;
     lastY = y;
-    const { width, height } = opts.cellSize();
-    if (width <= 0 || height <= 0) return;
+    lastMoveTs = now;
+    const { width, height } = cachedCell;
+    if (width <= 0 || height <= 0 || !cachedRect) return;
     acc += dy;
-    // One wheel report per cell of movement (≈ one line of history).
+    // One wheel report per cell of movement (≈ one line of history), batched per frame.
     const step = Math.max(8, height);
-    while (Math.abs(acc) >= step) {
+    const lines = Math.trunc(Math.abs(acc) / step);
+    if (lines > 0) {
       const up = acc > 0; // finger down => earlier lines (like a trackpad)
-      acc -= up ? step : -step;
-      const rect = element.getBoundingClientRect();
-      const t = ev.touches[0];
-      const col = Math.max(1, Math.min(999, Math.floor((t.clientX - rect.left) / width) + 1));
-      const row = Math.max(1, Math.min(999, Math.floor((t.clientY - rect.top) / height) + 1));
-      opts.onWheel(up, col, row);
+      acc -= (up ? 1 : -1) * lines * step;
+      lastCol = Math.max(1, Math.min(999, Math.floor((t.clientX - cachedRect.left) / width) + 1));
+      lastRow = Math.max(1, Math.min(999, Math.floor((t.clientY - cachedRect.top) / height) + 1));
+      emitLines(up, Math.min(lines, 16), lastCol, lastRow);
     }
   };
 
@@ -576,6 +687,7 @@ export function initTouchScroll(opts: TouchScrollOptions): () => void {
   element.addEventListener("touchcancel", stop, { passive: false });
 
   return () => {
+    cancelMomentum();
     element.removeEventListener("touchstart", onStart);
     element.removeEventListener("touchmove", onMove);
     element.removeEventListener("touchend", stop);

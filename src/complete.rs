@@ -8,7 +8,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_RESULTS: usize = 8;
 const MAX_DIR_ENTRIES: usize = 400;
-const PATH_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_GIT_REFS: usize = 500;
+const PATH_CACHE_TTL: Duration = Duration::from_secs(300);
+const DIR_CACHE_TTL: Duration = Duration::from_secs(2);
+const GIT_REFS_CACHE_TTL: Duration = Duration::from_secs(5);
 const HALF_LIFE_DAYS: f64 = 14.0;
 
 #[derive(Debug, Clone, Serialize)]
@@ -172,10 +175,10 @@ impl HistoryStore {
         }
     }
 
-    fn record(&mut self, session_id: &str, cmd: &str, cwd: &Path) {
+    fn record(&mut self, session_id: &str, cmd: &str, cwd: &Path) -> Option<(PathBuf, String)> {
         let trimmed = cmd.trim();
         if is_noise_command(trimmed) {
-            return;
+            return None;
         }
         let ts = now_unix_secs();
         let cwd_str = cwd.to_string_lossy().to_string();
@@ -194,29 +197,29 @@ impl HistoryStore {
         self.last_cmd_by_session
             .insert(session_id.to_string(), trimmed.to_string());
 
-        if let Some(parent) = self.store_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.store_path)
-        {
-            let rec = PersistedHistoryRecord {
-                cmd: trimmed.to_string(),
-                cwd: cwd_str,
-                ts,
-            };
-            if let Ok(line) = serde_json::to_string(&rec) {
-                let _ = writeln!(file, "{line}");
-            }
-        }
+        let rec = PersistedHistoryRecord {
+            cmd: trimmed.to_string(),
+            cwd: cwd_str,
+            ts,
+        };
+        serde_json::to_string(&rec)
+            .ok()
+            .map(|line| (self.store_path.clone(), line))
     }
+}
+
+#[derive(Debug, Clone)]
+struct CachedDirEntry {
+    name: String,
+    is_dir: bool,
+    is_exec: bool,
 }
 
 pub struct CompletionEngine {
     history: RwLock<HistoryStore>,
     path_bins: RwLock<(Instant, Arc<Vec<String>>)>,
+    dir_cache: RwLock<HashMap<PathBuf, (Instant, Arc<Vec<CachedDirEntry>>)>>,
+    git_refs_cache: RwLock<HashMap<PathBuf, (Instant, Arc<Vec<(String, &'static str)>>)>>,
 }
 
 impl CompletionEngine {
@@ -225,12 +228,30 @@ impl CompletionEngine {
         Self {
             history: RwLock::new(HistoryStore::load()),
             path_bins: RwLock::new((Instant::now(), bins)),
+            dir_cache: RwLock::new(HashMap::new()),
+            git_refs_cache: RwLock::new(HashMap::new()),
         }
     }
 
     pub fn record_command(&self, session_id: &str, cmd: &str, cwd: &Path) {
-        if let Ok(mut hist) = self.history.write() {
-            hist.record(session_id, cmd, cwd);
+        let persist = self
+            .history
+            .write()
+            .ok()
+            .and_then(|mut hist| hist.record(session_id, cmd, cwd));
+        // Perform disk I/O outside the history write lock so concurrent
+        // completion reads never block on filesystem latency.
+        if let Some((store_path, line)) = persist {
+            if let Some(parent) = store_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&store_path)
+            {
+                let _ = writeln!(file, "{line}");
+            }
         }
     }
 
@@ -266,7 +287,7 @@ impl CompletionEngine {
                 || first.starts_with("~/")
                 || first.starts_with("..")
             {
-                collect_path_candidates(first, cwd, false, true, &mut candidates);
+                self.collect_path_candidates(first, cwd, false, true, &mut candidates);
             } else {
                 self.collect_executable_candidates(first, &mut candidates);
             }
@@ -300,14 +321,14 @@ impl CompletionEngine {
                     "checkout" | "switch" | "merge" | "rebase" | "diff" | "branch" | "push" | "pull" | "reset" | "log"
                 ) && !current_arg.starts_with('-')
                 {
-                    collect_git_ref_candidates(cwd, current_arg, &mut candidates);
+                    self.collect_git_ref_candidates(cwd, current_arg, &mut candidates);
                 }
             }
 
             // 2c. Real-time filesystem path completion
             let dirs_only = matches!(first, "cd" | "pushd" | "rmdir");
             if !current_arg.starts_with('-') || current_arg.is_empty() {
-                collect_path_candidates(current_arg, cwd, dirs_only, false, &mut candidates);
+                self.collect_path_candidates(current_arg, cwd, dirs_only, false, &mut candidates);
             }
         }
 
@@ -454,6 +475,246 @@ impl CompletionEngine {
             });
         }
     }
+
+    fn load_dir_entries_cached(&self, search_dir: &Path) -> Option<Arc<Vec<CachedDirEntry>>> {
+        if let Ok(cache) = self.dir_cache.read() {
+            if let Some((ts, entries)) = cache.get(search_dir) {
+                if ts.elapsed() < DIR_CACHE_TTL {
+                    return Some(Arc::clone(entries));
+                }
+            }
+        }
+        let entries = fs::read_dir(search_dir).ok()?;
+        let mut list = Vec::with_capacity(64);
+        for entry in entries.take(MAX_DIR_ENTRIES).flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            // Prefer d_type via file_type() (zero stat() syscall on Linux ext4/xfs/tmpfs)
+            // and fall back to metadata() only for symlinks or exec check.
+            let ft = entry.file_type().ok();
+            let (is_dir, is_exec) = match ft {
+                Some(t) if t.is_dir() => (true, true),
+                Some(t) if t.is_file() => {
+                    #[cfg(unix)]
+                    let exec = {
+                        use std::os::unix::fs::PermissionsExt;
+                        entry
+                            .metadata()
+                            .map(|m| m.permissions().mode() & 0o111 != 0)
+                            .unwrap_or(false)
+                    };
+                    #[cfg(not(unix))]
+                    let exec = false;
+                    (false, exec)
+                }
+                _ => match entry.metadata() {
+                    Ok(m) => {
+                        let d = m.is_dir();
+                        #[cfg(unix)]
+                        let exec = {
+                            use std::os::unix::fs::PermissionsExt;
+                            d || (m.permissions().mode() & 0o111 != 0)
+                        };
+                        #[cfg(not(unix))]
+                        let exec = d;
+                        (d, exec)
+                    }
+                    Err(_) => continue,
+                },
+            };
+            list.push(CachedDirEntry {
+                name,
+                is_dir,
+                is_exec,
+            });
+        }
+        let arc = Arc::new(list);
+        if let Ok(mut cache) = self.dir_cache.write() {
+            if cache.len() >= 64 {
+                cache.retain(|_, (ts, _)| ts.elapsed() < DIR_CACHE_TTL);
+                if cache.len() >= 64 {
+                    cache.clear();
+                }
+            }
+            cache.insert(search_dir.to_path_buf(), (Instant::now(), Arc::clone(&arc)));
+        }
+        Some(arc)
+    }
+
+    fn collect_path_candidates(
+        &self,
+        token: &str,
+        cwd: &Path,
+        dirs_only: bool,
+        exec_only: bool,
+        out: &mut Vec<CompletionItem>,
+    ) {
+        let (dir_part, name_prefix) = match token.rfind('/') {
+            Some(idx) => (&token[..=idx], &token[idx + 1..]),
+            None => ("", token),
+        };
+
+        let search_dir: PathBuf = if dir_part.is_empty() {
+            cwd.to_path_buf()
+        } else if let Some(rest) = dir_part.strip_prefix("~/") {
+            std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join(rest))
+                .unwrap_or_else(|_| PathBuf::from("/root").join(rest))
+        } else if dir_part == "~" {
+            std::env::var("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("/root"))
+        } else if dir_part.starts_with('/') {
+            PathBuf::from(dir_part)
+        } else {
+            cwd.join(dir_part)
+        };
+
+        let Some(entries) = self.load_dir_entries_cached(&search_dir) else {
+            return;
+        };
+
+        let show_hidden = name_prefix.starts_with('.');
+        let name_prefix_len = name_prefix.chars().count();
+
+        for entry in entries.iter() {
+            if !show_hidden && entry.name.starts_with('.') {
+                continue;
+            }
+            if dirs_only && !entry.is_dir {
+                continue;
+            }
+            if exec_only && !entry.is_dir && !entry.is_exec {
+                continue;
+            }
+
+            let Some(score) = fuzzy_score(name_prefix, &entry.name) else {
+                continue;
+            };
+            if !name_prefix.is_empty() && score < 380.0 {
+                continue;
+            }
+
+            let escaped = escape_path_token(&entry.name);
+            let display = if entry.is_dir {
+                format!("{dir_part}{}/", entry.name)
+            } else {
+                format!("{dir_part}{}", entry.name)
+            };
+            let full_escaped = if entry.is_dir {
+                format!("{escaped}/")
+            } else {
+                escaped
+            };
+
+            let is_prefix = full_escaped.starts_with(name_prefix);
+            let (insert_text, replace_len, ghost_suffix) = if is_prefix {
+                let suffix = full_escaped[name_prefix.len()..].to_string();
+                (suffix.clone(), 0, Some(suffix))
+            } else {
+                (full_escaped, name_prefix_len, None)
+            };
+
+            let kind_boost = if entry.is_dir && dirs_only {
+                160.0
+            } else if entry.is_dir {
+                60.0
+            } else {
+                20.0
+            };
+
+            out.push(CompletionItem {
+                label: display,
+                insert_text,
+                replace_len,
+                ghost_suffix,
+                kind: if entry.is_dir { "dir" } else { "file" },
+                detail: Some(if entry.is_dir { "directory" } else { "file" }.to_string()),
+                score: score * 0.78 + kind_boost,
+            });
+        }
+    }
+
+    fn load_git_refs_cached(&self, git_dir: &Path) -> Arc<Vec<(String, &'static str)>> {
+        if let Ok(cache) = self.git_refs_cache.read() {
+            if let Some((ts, refs)) = cache.get(git_dir) {
+                if ts.elapsed() < GIT_REFS_CACHE_TTL {
+                    return Arc::clone(refs);
+                }
+            }
+        }
+        let mut refs: Vec<(String, &'static str)> = Vec::new();
+        collect_refs_recursive(&git_dir.join("refs/heads"), "", "branch", &mut refs);
+        collect_refs_recursive(&git_dir.join("refs/remotes"), "", "remote", &mut refs);
+        if refs.len() < MAX_GIT_REFS {
+            if let Ok(packed) = fs::read_to_string(git_dir.join("packed-refs")) {
+                for line in packed.lines() {
+                    if refs.len() >= MAX_GIT_REFS {
+                        break;
+                    }
+                    if line.starts_with('#') || line.starts_with('^') {
+                        continue;
+                    }
+                    if let Some((_, ref_name)) = line.split_once(' ') {
+                        if let Some(b) = ref_name.strip_prefix("refs/heads/") {
+                            refs.push((b.to_string(), "branch"));
+                        } else if let Some(r) = ref_name.strip_prefix("refs/remotes/") {
+                            if !r.ends_with("/HEAD") {
+                                refs.push((r.to_string(), "remote"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let arc = Arc::new(refs);
+        if let Ok(mut cache) = self.git_refs_cache.write() {
+            if cache.len() >= 32 {
+                cache.retain(|_, (ts, _)| ts.elapsed() < GIT_REFS_CACHE_TTL);
+                if cache.len() >= 32 {
+                    cache.clear();
+                }
+            }
+            cache.insert(git_dir.to_path_buf(), (Instant::now(), Arc::clone(&arc)));
+        }
+        arc
+    }
+
+    fn collect_git_ref_candidates(&self, cwd: &Path, prefix: &str, out: &mut Vec<CompletionItem>) {
+        let Some(git_dir) = find_git_dir(cwd) else {
+            return;
+        };
+        let refs = self.load_git_refs_cached(&git_dir);
+
+        let prefix_len = prefix.chars().count();
+        for (name, kind_label) in refs.iter() {
+            if name == prefix {
+                continue;
+            }
+            let Some(score) = fuzzy_score(prefix, name) else {
+                continue;
+            };
+            if !prefix.is_empty() && score < 380.0 {
+                continue;
+            }
+            let is_prefix = name.starts_with(prefix);
+            let (insert_text, replace_len, ghost_suffix) = if is_prefix {
+                let suffix = name[prefix.len()..].to_string();
+                (suffix.clone(), 0, Some(suffix))
+            } else {
+                (name.clone(), prefix_len, None)
+            };
+            let local_boost = if *kind_label == "branch" { 130.0 } else { 50.0 };
+            out.push(CompletionItem {
+                label: name.clone(),
+                insert_text,
+                replace_len,
+                ghost_suffix,
+                kind: "git",
+                detail: Some((*kind_label).to_string()),
+                score: score * 0.82 + local_boost,
+            });
+        }
+    }
 }
 
 fn finalize_candidates(seq: u32, mut candidates: Vec<CompletionItem>) -> CompletionResponse {
@@ -566,172 +827,6 @@ pub fn fuzzy_score(pattern: &str, candidate: &str) -> Option<f64> {
     Some(final_score.min(860.0))
 }
 
-fn collect_path_candidates(
-    token: &str,
-    cwd: &Path,
-    dirs_only: bool,
-    exec_only: bool,
-    out: &mut Vec<CompletionItem>,
-) {
-    let (dir_part, name_prefix) = match token.rfind('/') {
-        Some(pos) => (&token[..=pos], &token[pos + 1..]),
-        None => ("", token),
-    };
-
-    let search_dir = if dir_part.is_empty() {
-        cwd.to_path_buf()
-    } else if let Some(rest) = dir_part.strip_prefix("~/") {
-        let home = std::env::var("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/root"));
-        home.join(rest)
-    } else if dir_part == "~/" {
-        std::env::var("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/root"))
-    } else if dir_part.starts_with('/') {
-        PathBuf::from(dir_part)
-    } else {
-        cwd.join(dir_part)
-    };
-
-    let Ok(entries) = fs::read_dir(&search_dir) else {
-        return;
-    };
-
-    let show_hidden = name_prefix.starts_with('.');
-    let name_prefix_len = name_prefix.chars().count();
-
-    for entry in entries.take(MAX_DIR_ENTRIES).flatten() {
-        let file_name = entry.file_name().to_string_lossy().to_string();
-        if !show_hidden && file_name.starts_with('.') {
-            continue;
-        }
-
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let is_dir = meta.is_dir();
-        if dirs_only && !is_dir {
-            continue;
-        }
-        if exec_only && !is_dir {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o111 == 0 {
-                    continue;
-                }
-            }
-        }
-
-        let Some(score) = fuzzy_score(name_prefix, &file_name) else {
-            continue;
-        };
-        if !name_prefix.is_empty() && score < 380.0 {
-            continue;
-        }
-
-        let escaped = escape_path_token(&file_name);
-        let display = if is_dir {
-            format!("{dir_part}{file_name}/")
-        } else {
-            format!("{dir_part}{file_name}")
-        };
-        let full_escaped = if is_dir {
-            format!("{escaped}/")
-        } else {
-            escaped
-        };
-
-        let is_prefix = full_escaped.starts_with(name_prefix);
-        let (insert_text, replace_len, ghost_suffix) = if is_prefix {
-            let suffix = full_escaped[name_prefix.len()..].to_string();
-            (suffix.clone(), 0, Some(suffix))
-        } else {
-            (full_escaped, name_prefix_len, None)
-        };
-
-        let kind_boost = if is_dir && dirs_only {
-            160.0
-        } else if is_dir {
-            60.0
-        } else {
-            20.0
-        };
-
-        out.push(CompletionItem {
-            label: display,
-            insert_text,
-            replace_len,
-            ghost_suffix,
-            kind: if is_dir { "dir" } else { "file" },
-            detail: Some(if is_dir { "directory" } else { "file" }.to_string()),
-            score: score * 0.78 + kind_boost,
-        });
-    }
-}
-
-fn collect_git_ref_candidates(cwd: &Path, prefix: &str, out: &mut Vec<CompletionItem>) {
-    let Some(git_dir) = find_git_dir(cwd) else {
-        return;
-    };
-    let mut refs: Vec<(String, &'static str)> = Vec::new();
-
-    // Local branches: .git/refs/heads/**
-    collect_refs_recursive(&git_dir.join("refs/heads"), "", "branch", &mut refs);
-    // Remote branches: .git/refs/remotes/**
-    collect_refs_recursive(&git_dir.join("refs/remotes"), "", "remote", &mut refs);
-
-    // Packed refs
-    if let Ok(packed) = fs::read_to_string(git_dir.join("packed-refs")) {
-        for line in packed.lines() {
-            if line.starts_with('#') || line.starts_with('^') {
-                continue;
-            }
-            if let Some((_, ref_name)) = line.split_once(' ') {
-                if let Some(b) = ref_name.strip_prefix("refs/heads/") {
-                    refs.push((b.to_string(), "branch"));
-                } else if let Some(r) = ref_name.strip_prefix("refs/remotes/") {
-                    if !r.ends_with("/HEAD") {
-                        refs.push((r.to_string(), "remote"));
-                    }
-                }
-            }
-        }
-    }
-
-    let prefix_len = prefix.chars().count();
-    for (name, kind_label) in refs {
-        if name == prefix {
-            continue;
-        }
-        let Some(score) = fuzzy_score(prefix, &name) else {
-            continue;
-        };
-        if !prefix.is_empty() && score < 380.0 {
-            continue;
-        }
-        let is_prefix = name.starts_with(prefix);
-        let (insert_text, replace_len, ghost_suffix) = if is_prefix {
-            let suffix = name[prefix.len()..].to_string();
-            (suffix.clone(), 0, Some(suffix))
-        } else {
-            (name.clone(), prefix_len, None)
-        };
-        let local_boost = if kind_label == "branch" { 130.0 } else { 50.0 };
-        out.push(CompletionItem {
-            label: name,
-            insert_text,
-            replace_len,
-            ghost_suffix,
-            kind: "git",
-            detail: Some(kind_label.to_string()),
-            score: score * 0.82 + local_boost,
-        });
-    }
-}
-
 fn find_git_dir(start: &Path) -> Option<PathBuf> {
     let mut cur = Some(start);
     while let Some(dir) = cur {
@@ -758,10 +853,16 @@ fn collect_refs_recursive(
     label: &'static str,
     out: &mut Vec<(String, &'static str)>,
 ) {
+    if out.len() >= MAX_GIT_REFS {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if out.len() >= MAX_GIT_REFS {
+            break;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
         let full = if prefix.is_empty() {
             name.clone()

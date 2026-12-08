@@ -19,7 +19,7 @@ use uuid::Uuid;
 const BROADCAST_CAPACITY: usize = 512;
 const PTY_READ_BUF_SIZE: usize = 16 * 1024;
 const TMUX_SESSION_PREFIX: &str = "oterm_";
-const CONTEXT_CACHE_TTL: Duration = Duration::from_millis(1500);
+const CONTEXT_CACHE_TTL: Duration = Duration::from_millis(3000);
 /// Longest accepted session name in chars (not bytes).
 pub const MAX_SESSION_NAME_CHARS: usize = 48;
 
@@ -1226,9 +1226,21 @@ fn inspect_tmux_context(socket: &str, tmux_name: &str) -> Option<SessionContext>
     }
     let fg_command = parts[0].trim().to_string();
     let cwd = PathBuf::from(parts[1].trim());
-    let alt_screen = parts[2].trim() == "1";
+    let mut alt_screen = parts[2].trim() == "1";
     let pane_tty = parts[3].trim();
-    let echo_enabled = check_tty_echo(pane_tty).unwrap_or(true);
+    let base_cmd = fg_command
+        .rsplit('/')
+        .next()
+        .unwrap_or(&fg_command)
+        .trim_start_matches('-');
+    let is_shell = matches!(base_cmd, "bash" | "zsh" | "sh" | "dash" | "fish" | "ash" | "ksh");
+    let (echo_enabled, raw_tui) = check_tty_mode(pane_tty, is_shell).unwrap_or((true, false));
+    if raw_tui {
+        // Non-shell foreground process running in raw/non-canonical mode (e.g.
+        // Claude Code, Codex, Gemini CLI, OpenCode, Ink/Bubbletea/Ratatui TUIs,
+        // fzf, less, vim). Treat as interactive TUI so Block Mode hands off cleanly.
+        alt_screen = true;
+    }
     let git_branch = read_git_branch(&cwd);
 
     Some(SessionContext {
@@ -1277,7 +1289,7 @@ fn read_git_branch(start: &std::path::Path) -> Option<String> {
     None
 }
 
-fn check_tty_echo(tty_path: &str) -> Option<bool> {
+fn check_tty_mode(tty_path: &str, is_shell: bool) -> Option<(bool, bool)> {
     if tty_path.is_empty() {
         return None;
     }
@@ -1285,12 +1297,16 @@ fn check_tty_echo(tty_path: &str) -> Option<bool> {
     let mut termios: libc::termios = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::tcgetattr(file.as_raw_fd(), &mut termios) };
     if rc == 0 {
+        let icanon = (termios.c_lflag & libc::ICANON) != 0;
+        let echo = (termios.c_lflag & libc::ECHO) != 0;
         // Interactive shells (GNU Readline / ZLE) run in non-canonical mode with
         // ECHO off because they echo characters themselves. Password prompts
         // (sudo, read -s, passwd) use canonical mode with ECHO off.
-        let icanon = (termios.c_lflag & libc::ICANON) != 0;
-        let echo = (termios.c_lflag & libc::ECHO) != 0;
-        Some(!(icanon && !echo))
+        // Non-shell foreground processes with ICANON off are raw-mode TUIs /
+        // interactive Agent CLIs (Claude Code, Codex, Gemini CLI, Ink, etc.).
+        let echo_enabled = !(icanon && !echo);
+        let raw_tui = !is_shell && !icanon;
+        Some((echo_enabled, raw_tui))
     } else {
         None
     }

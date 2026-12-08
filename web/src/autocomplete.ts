@@ -7,9 +7,9 @@ export interface AutocompleteCallbacks {
   onRecordCommand: (cmd: string) => void;
 }
 
-const DEBOUNCE_MS = 80;
+const DEBOUNCE_MS = 30;
 const MAX_VISIBLE_ITEMS = 6;
-const TYPING_WINDOW_MS = 2000;
+const TYPING_WINDOW_MS = 2500;
 
 interface CellMetrics {
   offsetX: number;
@@ -47,6 +47,8 @@ export class AutocompleteController {
   private items: CompletionItem[] = [];
   private selectedIdx = 0;
   private lastRequestedLine = "";
+  private cachedQuery = "";
+  private cachedItems: CompletionItem[] = [];
   private lastTypedAtMs = 0;
   private metrics: CellMetrics | null = null;
 
@@ -99,11 +101,40 @@ export class AutocompleteController {
     this.lastTypedAtMs = Date.now();
   }
 
+  /** Mobile accessory bar helpers so Tab / Right / Esc work on touch keyboards. */
+  public tryAcceptSelected(): boolean {
+    if (!this.enabled || !this.hasSuggestions()) return false;
+    const item = this.items[this.selectedIdx];
+    if (!item) return false;
+    this.acceptItem(item);
+    return true;
+  }
+
+  public tryAcceptGhost(): boolean {
+    if (!this.enabled || !this.hasGhost()) return false;
+    const item = this.items[this.selectedIdx];
+    if (!item?.ghost_suffix) return false;
+    this.acceptItem(item);
+    return true;
+  }
+
+  public tryDismiss(): boolean {
+    if (!this.hasSuggestions()) return false;
+    this.dismissed = true;
+    this.hide();
+    return true;
+  }
+
   /** Called from xterm attachCustomKeyEventHandler on keydown. Returns false if consumed. */
   public handleKeyDown(ev: KeyboardEvent): boolean {
     if (!this.enabled) return true;
-    // Never intercept IME composition keys (Chinese/CJK input)
-    if (ev.isComposing || ev.keyCode === 229) return true;
+    // Never intercept IME composition keys (Chinese/CJK & Android Gboard keyCode 229),
+    // but DO clear `dismissed` and refresh typing timestamp so mobile autocomplete stays alive.
+    if (ev.isComposing || ev.keyCode === 229) {
+      this.dismissed = false;
+      this.lastTypedAtMs = Date.now();
+      return true;
+    }
 
     // Enter: record command for Frecency + CWD + Markov learning, then clear UI
     if (ev.key === "Enter" && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
@@ -237,15 +268,55 @@ export class AutocompleteController {
     if (!this.enabled || this.dismissed || seq !== this.reqSeq) {
       return;
     }
-    // Verify terminal didn't enter alt-screen or change line while in-flight
     const current = this.extractCurrentCommand();
-    if (!current || current !== this.lastRequestedLine) {
+    if (!current) {
       this.hide();
       return;
     }
-    this.items = items.slice(0, MAX_VISIBLE_ITEMS);
-    this.selectedIdx = 0;
-    this.render();
+    if (current === this.lastRequestedLine) {
+      this.cachedQuery = current;
+      this.cachedItems = items;
+      this.items = items.slice(0, MAX_VISIBLE_ITEMS);
+      this.selectedIdx = 0;
+      this.render();
+      return;
+    }
+    // User typed more characters while request was in flight: narrow locally
+    // instead of dropping the response so suggestions appear smoothly while typing.
+    if (this.lastRequestedLine && current.startsWith(this.lastRequestedLine)) {
+      const added = current.slice(this.lastRequestedLine.length);
+      const narrowed = this.narrowItemsLocally(items, added);
+      this.cachedQuery = this.lastRequestedLine;
+      this.cachedItems = items;
+      if (narrowed.length > 0) {
+        this.items = narrowed.slice(0, MAX_VISIBLE_ITEMS);
+        this.selectedIdx = 0;
+        this.render();
+        return;
+      }
+    }
+    this.hide();
+  }
+
+  private narrowItemsLocally(source: CompletionItem[], added: string): CompletionItem[] {
+    if (!added) return source;
+    const out: CompletionItem[] = [];
+    for (const item of source) {
+      if (item.replace_len === 0 && item.insert_text.startsWith(added)) {
+        const nextInsert = item.insert_text.slice(added.length);
+        if (!nextInsert) continue;
+        const nextGhost =
+          item.ghost_suffix && item.ghost_suffix.startsWith(added)
+            ? item.ghost_suffix.slice(added.length) || undefined
+            : undefined;
+        out.push({
+          ...item,
+          insert_text: nextInsert,
+          ghost_suffix: nextGhost,
+        });
+      }
+    }
+    return out;
   }
 
   public clear(): void {
@@ -298,6 +369,17 @@ export class AutocompleteController {
       this.render();
       return;
     }
+    // Instant local prefix filtering from the last cached response (<1ms)
+    // while firing a background server refresh for new candidates.
+    if (this.cachedQuery && cmd.startsWith(this.cachedQuery) && this.cachedItems.length > 0) {
+      const added = cmd.slice(this.cachedQuery.length);
+      const narrowed = this.narrowItemsLocally(this.cachedItems, added);
+      if (narrowed.length > 0) {
+        this.items = narrowed.slice(0, MAX_VISIBLE_ITEMS);
+        this.selectedIdx = 0;
+        this.render();
+      }
+    }
     this.lastRequestedLine = cmd;
     this.reqSeq = (this.reqSeq + 1) & 0x7fffffff;
     this.callbacks.onRequest(this.reqSeq, cmd);
@@ -318,11 +400,15 @@ export class AutocompleteController {
     const curLine = buf.getLine(absRow);
     if (!curLine) return null;
 
-    // Ensure cursor is at the end of visible text on the current line
+    // Ensure cursor is at the end of user input on the current line.
+    // Tolerate right-prompts (RPROMPT / Starship) separated by 3+ spaces after cursor.
     const fullCurrentText = curLine.translateToString(true);
     const beforeCursor = curLine.translateToString(false, 0, buf.cursorX);
     if (fullCurrentText.length > beforeCursor.trimEnd().length) {
-      return null;
+      const afterCursor = fullCurrentText.slice(beforeCursor.length);
+      if (!/^\s{3,}\S/.test(afterCursor)) {
+        return null;
+      }
     }
 
     // Join wrapped lines if the command spans multiple rows
@@ -343,8 +429,8 @@ export class AutocompleteController {
     }
     logical += beforeCursor;
 
-    // Match standard shell prompt delimiter ($ , # , % , ❯ , ➜ )
-    const match = logical.match(/^[^#$%❯➜\n]*[#$%❯➜]\s(.*)$/);
+    // Match standard shell prompt delimiter ($ , # , % , ❯ , ➜ , > , λ , » )
+    const match = logical.match(/^[^#$%❯➜>λ»\n]*[#$%❯➜>λ»]\s(.*)$/);
     if (!match) return null;
 
     const input = match[1];
@@ -426,33 +512,59 @@ export class AutocompleteController {
       </div>`;
 
     this.popupEl.querySelectorAll<HTMLElement>(".ac-item").forEach((el) => {
-      el.addEventListener("mousedown", (e) => {
+      let downY = 0;
+      let downType = "mouse";
+      el.addEventListener("pointerdown", (e) => {
+        e.stopPropagation();
+        downY = e.clientY;
+        downType = e.pointerType;
+        if (e.pointerType !== "touch") {
+          // Keep focus on desktop textarea when clicking an item
+          e.preventDefault();
+        }
+      });
+      el.addEventListener("click", (e) => {
         e.preventDefault();
+        e.stopPropagation();
+        if (Math.abs(e.clientY - downY) > 10) return;
         const idx = Number(el.dataset.idx);
         const item = this.items[idx];
         if (item) {
           this.acceptItem(item);
-          this.term.focus();
+          if (downType !== "touch") {
+            this.term.focus();
+          }
         }
       });
     });
 
     this.popupEl.classList.remove("hidden");
 
-    // Position popup smartly below cursor, or flip above if near bottom
-    // Estimate popup height from item count to avoid forced synchronous layout reflow
-    const popupWidth = Math.min(460, pos.wrapWidth - 20);
-    const estPopupHeight = this.items.length * 30 + 36;
-    const left = Math.max(8, Math.min(pos.x, pos.wrapWidth - popupWidth - 10));
-    const spaceBelow = pos.wrapHeight - (pos.y + pos.cellHeight);
-    const top =
-      spaceBelow >= estPopupHeight + 10
-        ? pos.y + pos.cellHeight + 4
-        : Math.max(8, pos.y - estPopupHeight - 4);
+    // Position popup smartly below cursor, or flip above if near bottom,
+    // clamping maxHeight so it NEVER overlaps the cursor line or clips behind
+    // a mobile virtual keyboard.
+    const isNarrow = pos.wrapWidth <= 640;
+    const popupWidth = Math.min(460, Math.max(180, pos.wrapWidth - 16));
+    const itemH = isNarrow ? 42 : 30;
+    const footerH = isNarrow ? 0 : 28;
+    const desiredHeight = Math.min(isNarrow ? 184 : 220, this.items.length * itemH + footerH + 10);
+    const left = Math.max(8, Math.min(pos.x, pos.wrapWidth - popupWidth - 8));
+    const spaceBelow = Math.max(0, pos.wrapHeight - (pos.y + pos.cellHeight) - 8);
+    const spaceAbove = Math.max(0, pos.y - 8);
+    let top: number;
+    let maxHeight: number;
+    if (spaceBelow >= desiredHeight || spaceBelow >= spaceAbove) {
+      top = pos.y + pos.cellHeight + 4;
+      maxHeight = Math.max(64, Math.min(desiredHeight, spaceBelow));
+    } else {
+      maxHeight = Math.max(64, Math.min(desiredHeight, spaceAbove));
+      top = Math.max(6, pos.y - maxHeight - 4);
+    }
 
     this.popupEl.style.left = `${left}px`;
     this.popupEl.style.top = `${top}px`;
     this.popupEl.style.width = `${popupWidth}px`;
+    this.popupEl.style.maxHeight = `${maxHeight}px`;
   }
 
   private getCursorPixelPosition(): {
@@ -485,6 +597,9 @@ export class AutocompleteController {
       this.metrics = m;
     }
 
+    // Always use live wrap dimensions so mobile keyboard open/close never uses stale wrapHeight
+    const liveWrapWidth = this.wrap.clientWidth || m.wrapWidth;
+    const liveWrapHeight = this.wrap.clientHeight || m.wrapHeight;
     const buf = this.term.buffer.active;
     const x = m.offsetX + buf.cursorX * m.cellWidth;
     const y = m.offsetY + buf.cursorY * m.cellHeight;
@@ -493,8 +608,8 @@ export class AutocompleteController {
       y,
       cellWidth: m.cellWidth,
       cellHeight: m.cellHeight,
-      wrapWidth: m.wrapWidth,
-      wrapHeight: m.wrapHeight,
+      wrapWidth: liveWrapWidth,
+      wrapHeight: liveWrapHeight,
     };
   }
 

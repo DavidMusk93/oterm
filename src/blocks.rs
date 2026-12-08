@@ -4,8 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum number of structured command blocks retained per session.
 const MAX_BLOCKS_PER_SESSION: usize = 150;
-/// Maximum output bytes retained per block (256 KiB) to bound memory usage.
-const MAX_BLOCK_OUTPUT_BYTES: usize = 256 * 1024;
+/// Maximum output bytes retained per block (512 KiB) via a rolling tail window.
+const MAX_BLOCK_OUTPUT_BYTES: usize = 512 * 1024;
 /// Maximum OSC payload length buffered while parsing a single marker.
 const MAX_OSC_LEN: usize = 4096;
 
@@ -53,6 +53,9 @@ pub enum BlockEvent {
         exit_code: i32,
         finished_at_ms: u64,
     },
+    TuiDetected {
+        id: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +73,7 @@ pub struct BlockTracker {
     next_id: u64,
     blocks: VecDeque<Block>,
     running_block_id: Option<u64>,
+    running_tui_notified: bool,
     osc_state: OscState,
     osc_buf: Vec<u8>,
 }
@@ -82,6 +86,7 @@ impl BlockTracker {
             next_id: 1,
             blocks: VecDeque::new(),
             running_block_id: None,
+            running_tui_notified: false,
             osc_state: OscState::Normal,
             osc_buf: Vec::with_capacity(128),
         }
@@ -181,41 +186,51 @@ impl BlockTracker {
         if text.is_empty() {
             return;
         }
+        // Fast TUI / Agent-CLI detection: if a running block emits alt-screen,
+        // synchronized output (?2026h, used by Ink/Claude Code/Codex/Gemini CLI),
+        // or full-screen clear+home, immediately notify clients to hand off to
+        // Line/TUI Mode without waiting for the 2s context poll.
+        if !self.running_tui_notified && contains_tui_control(&text) {
+            self.running_tui_notified = true;
+            events.push(BlockEvent::TuiDetected { id: run_id });
+        }
+
         if let Some(block) = self.blocks.iter_mut().rev().find(|b| b.id == run_id) {
-            let remaining = MAX_BLOCK_OUTPUT_BYTES.saturating_sub(block.output.len());
-            if remaining == 0 {
-                if !block.truncated {
-                    block.truncated = true;
-                    events.push(BlockEvent::BlockAppend {
-                        id: run_id,
-                        chunk: String::new(),
-                        truncated: true,
-                    });
+            // Rolling tail window: never freeze or silently drop new output.
+            if text.len() >= MAX_BLOCK_OUTPUT_BYTES {
+                let mut start = text.len() - MAX_BLOCK_OUTPUT_BYTES;
+                while start < text.len() && !text.is_char_boundary(start) {
+                    start += 1;
                 }
-                return;
-            }
-            if text.len() <= remaining {
-                block.output.push_str(&text);
-                events.push(BlockEvent::BlockAppend {
-                    id: run_id,
-                    chunk: text,
-                    truncated: block.truncated,
-                });
-            } else {
-                // Truncate safely on a UTF-8 char boundary
-                let mut cut = remaining;
-                while cut > 0 && !text.is_char_boundary(cut) {
-                    cut -= 1;
+                if let Some(nl) = text[start..].find('\n') {
+                    if start + nl + 1 < text.len() {
+                        start += nl + 1;
+                    }
                 }
-                let slice = text[..cut].to_string();
-                block.output.push_str(&slice);
+                block.output = text[start..].to_string();
                 block.truncated = true;
-                events.push(BlockEvent::BlockAppend {
-                    id: run_id,
-                    chunk: slice,
-                    truncated: true,
-                });
+            } else {
+                block.output.push_str(&text);
+                if block.output.len() > MAX_BLOCK_OUTPUT_BYTES {
+                    let excess = block.output.len() - MAX_BLOCK_OUTPUT_BYTES;
+                    let mut trim_at = excess;
+                    while trim_at < block.output.len() && !block.output.is_char_boundary(trim_at) {
+                        trim_at += 1;
+                    }
+                    if let Some(nl) = block.output[trim_at..].find('\n') {
+                        if trim_at + nl + 1 < block.output.len() {
+                            trim_at += nl + 1;
+                        }
+                    }
+                    block.output.drain(..trim_at);
+                    block.truncated = true;
+                }
             }
+            events.push(BlockEvent::BlockAppend {
+                id: run_id,
+                chunk: text,
+                truncated: block.truncated,
+            });
         }
     }
 
@@ -293,6 +308,7 @@ impl BlockTracker {
                 self.blocks.pop_front();
             }
             self.running_block_id = Some(id);
+            self.running_tui_notified = false;
             events.push(BlockEvent::BlockStart { block });
         } else if let Some(code_raw) = rest.strip_prefix("D") {
             let exit_code = code_raw
@@ -301,6 +317,7 @@ impl BlockTracker {
                 .and_then(|v| v.trim().parse::<i32>().ok())
                 .unwrap_or(0);
             if let Some(open_id) = self.running_block_id.take() {
+                self.running_tui_notified = false;
                 let now = now_ms();
                 if let Some(b) = self.blocks.iter_mut().rev().find(|b| b.id == open_id) {
                     b.finished_at_ms = Some(now);
@@ -314,6 +331,17 @@ impl BlockTracker {
             }
         }
     }
+}
+
+fn contains_tui_control(s: &str) -> bool {
+    if !s.contains('\x1b') {
+        return false;
+    }
+    s.contains("\x1b[?1049h")
+        || s.contains("\x1b[?47h")
+        || s.contains("\x1b[?1047h")
+        || s.contains("\x1b[?2026h")
+        || (s.contains("\x1b[2J") && (s.contains("\x1b[H") || s.contains("\x1b[1;1H")))
 }
 
 fn now_ms() -> u64 {

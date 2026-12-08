@@ -7,7 +7,7 @@
   <title>oterm</title>
   <link rel="icon" type="image/svg+xml" href="./logo.svg?v=4" />
   <link rel="stylesheet" href="./xterm.css" />
-  <link rel="stylesheet" href="./styles.css?v=13" />
+  <link rel="stylesheet" href="./styles.css?v=15" />
 </head>
 <body>
   <div id="app">
@@ -41,7 +41,7 @@
           <option value="gruvbox">Gruvbox</option>
           <option value="light">Solarized Light</option>
         </select>
-        <button id="btn-render-mode" class="mode-pill" data-topbar-id="tb_mode" title="Toggle Warp Blocks / Raw Terminal">Blocks</button>
+        <button id="btn-render-mode" class="mode-pill" data-topbar-id="tb_mode" title="Line Mode (click for Block Mode · Alt+B)">Line</button>
         <button id="btn-select-copy" class="icon-btn" data-topbar-id="tb_copy" title="Select &amp; Copy terminal text">⧉</button>
         <button id="btn-search" class="icon-btn" data-topbar-id="tb_search" title="Search scrollback (Ctrl+Shift+F)">⌕</button>
         <button id="btn-ac-toggle" class="icon-btn active" data-topbar-id="tb_ac" title="Toggle smart autocomplete (→ ghost / Tab accept)">✦</button>
@@ -71,8 +71,8 @@
       <div id="warp-view" class="warp-view hidden">
         <div id="warp-blocks-scroll" class="warp-blocks-scroll">
           <div id="warp-blocks-empty" class="warp-empty">
-            <div class="warp-empty-title">Warp Block Mode</div>
-            <div class="warp-empty-sub">Run commands below — native wrapping, crisp text, auto TUI handoff.</div>
+            <div class="warp-empty-title">Block Mode · Content Reshape</div>
+            <div class="warp-empty-sub">Commands render as clean blocks with automatic Tables, JSON trees, Diffs, Log filters, and Markdown. Press Tab to autocomplete.</div>
           </div>
           <div id="warp-blocks-list" class="warp-blocks-list"></div>
         </div>
@@ -81,7 +81,8 @@
           <div class="warp-input-meta">
             <span id="warp-input-cwd" class="ctx-chip ctx-cwd">~</span>
             <span id="warp-input-branch" class="ctx-chip ctx-branch hidden"></span>
-            <span class="warp-input-hint hide-sm">Enter run · Shift+Enter newline · ↑↓ history</span>
+            <button id="btn-warp-reshape-toggle" class="warp-reshape-toggle active" type="button" title="Toggle automatic Content Reshape on command blocks">✦ Reshape</button>
+            <span class="warp-input-hint hide-sm">Tab complete · Enter run · ^L clear</span>
           </div>
           <div class="warp-input-row">
             <span class="warp-prompt-glyph" aria-hidden="true">❯</span>
@@ -89,7 +90,7 @@
               id="warp-input"
               class="warp-input"
               rows="1"
-              placeholder="Run a command..."
+              placeholder="Run a command… (Tab complete, ↑↓ history)"
               autocomplete="off"
               autocorrect="off"
               autocapitalize="off"
@@ -123,6 +124,7 @@
       <div class="ctx-right">
         <button id="btn-prev-cmd" class="ctx-action hide-sm" title="Jump to previous command block">↑ Prev Cmd</button>
         <button id="btn-next-cmd" class="ctx-action hide-sm" title="Jump to next command block">↓ Next Cmd</button>
+        <button id="btn-reshape-last" class="ctx-action ctx-reshape-btn" title="Reshape latest output into Table / JSON / Diff / Logs / Markdown">✦ Reshape</button>
         <button id="btn-copy-block" class="ctx-action" title="Copy last command &amp; output block"><span class="copy-label">⧉ Copy Output</span><span class="copy-label-sm">Copy</span></button>
       </div>
     </footer>
@@ -207,6 +209,25 @@
       </section>
     </div>
 
+    <!-- On-demand Content Reshape Sheet (available directly from Line Mode) -->
+    <div id="reshape-overlay" class="modal-overlay hidden" aria-hidden="true">
+      <section class="reshape-card" role="dialog" aria-modal="true" aria-label="Content Reshape Inspector">
+        <header class="reshape-head">
+          <div class="reshape-head-left">
+            <span class="reshape-title">✦ Content Reshape</span>
+            <span id="reshape-sheet-cmd" class="reshape-cmd"></span>
+            <span id="reshape-sheet-badge" class="warp-reshape-badge hidden"></span>
+          </div>
+          <div class="reshape-head-actions">
+            <div id="reshape-sheet-tabs" class="warp-reshape-tabs"></div>
+            <button type="button" id="reshape-btn-copy" class="mini-btn">Copy</button>
+            <button type="button" id="reshape-btn-close" class="mini-btn">✕</button>
+          </div>
+        </header>
+        <div id="reshape-sheet-body" class="reshape-sheet-body"></div>
+      </section>
+    </div>
+
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
 
@@ -250,6 +271,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=16"></script>
+  <script type="module" src="./app.js?v=18"></script>
 </body>
 </html>

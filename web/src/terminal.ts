@@ -320,20 +320,24 @@ export class OtermView {
         } catch {
           // ignore
         }
-        if (this.webglLosses >= 2) {
-          // Two losses in one session: stop fighting the GPU and remember it so
-          // the next load starts on the DOM renderer (?gl=1 re-enables WebGL).
-          try {
-            localStorage.setItem(GL_DISABLED_KEY, "1");
-          } catch {
-            // ignore
-          }
+        if (this.webglLosses >= 4) {
+          // Repeated rapid losses in this session: stay on DOM renderer for
+          // now without permanently poisoning localStorage across reloads.
           return;
         }
         this.scheduleWebglRecovery(1500);
       });
       this.term.loadAddon(webgl);
       this.webglAddon = webgl;
+      if (document.fonts && typeof document.fonts.ready?.then === "function") {
+        document.fonts.ready.then(() => {
+          try {
+            this.webglAddon?.clearTextureAtlas();
+          } catch {
+            // ignore
+          }
+        });
+      }
     } catch {
       // Canvas/GPU unavailable (blocklist, OOM): the DOM renderer stays in charge.
       this.webglAddon = null;
@@ -579,7 +583,7 @@ export class OtermView {
   }
 
   public writeChunk(data: Uint8Array, endSeq: bigint, fullReset = false): void {
-    const SLICE_SIZE = 16 * 1024;
+    const SLICE_SIZE = 32 * 1024;
     if (fullReset && !this.isIdle) {
       // Order matters: a replacement may only be applied on a quiet parser.
       this.pendingReset = { data, endSeq };
@@ -665,35 +669,27 @@ export class OtermView {
   }
 
   private pumpWriteQueue(): void {
-    const FRAME_BUDGET_MS = 8;
-    const start = performance.now();
+    if (this.writeQueue.length === 0) return;
     const epoch = this.sessionEpoch;
-    while (this.writeQueue.length > 0) {
-      const item = this.writeQueue.shift()!;
+    // Pump ONE slice (up to 32 KiB) per animation frame and wait for xterm's
+    // async parser callback before scheduling the next frame. Previously a
+    // synchronous while-loop drained the entire queue into xterm in <1ms,
+    // causing multi-frame stalls on large snapshots/bursts.
+    const item = this.writeQueue.shift()!;
+    const hasMore = this.writeQueue.length > 0;
+    this.inFlightWrites += 1;
+    this.term.write(item.data, () => {
+      if (epoch !== this.sessionEpoch) return;
+      this.inFlightWrites = Math.max(0, this.inFlightWrites - 1);
       if (item.isLast) {
-        const { endSeq, totalBytes } = item;
-        this.inFlightWrites += 1;
-        this.term.write(item.data, () => {
-          if (epoch !== this.sessionEpoch) return;
-          this.inFlightWrites = Math.max(0, this.inFlightWrites - 1);
-          this.callbacks.onAck(endSeq, totalBytes);
-          this.emitScrollState();
-          this.callbacks.onRendered?.();
-        });
-      } else {
-        this.inFlightWrites += 1;
-        this.term.write(item.data, () => {
-          if (epoch !== this.sessionEpoch) return;
-          this.inFlightWrites = Math.max(0, this.inFlightWrites - 1);
-        });
+        this.callbacks.onAck(item.endSeq, item.totalBytes);
+        this.emitScrollState();
+        this.callbacks.onRendered?.();
       }
-      if (performance.now() - start >= FRAME_BUDGET_MS) {
-        break;
+      if (hasMore || this.writeQueue.length > 0) {
+        this.schedulePump();
       }
-    }
-    if (this.writeQueue.length > 0) {
-      this.schedulePump();
-    }
+    });
   }
 
   /**
@@ -805,8 +801,21 @@ export class OtermView {
     this.webglAddon?.clearTextureAtlas();
     localStorage.setItem("oterm_theme", name);
     const root = document.documentElement.style;
+    const isLight = name === "light";
+    document.documentElement.dataset.theme = name;
+    document.documentElement.classList.toggle("theme-light", isLight);
     root.setProperty("--term-bg", theme.background || "#131620");
     root.setProperty("--term-fg", theme.foreground || "#c0caf5");
+    root.setProperty("--block-bg", isLight ? "#f5eedc" : "color-mix(in srgb, var(--term-bg) 86%, var(--term-fg) 14%)");
+    root.setProperty("--block-head-bg", isLight ? "#eee8d5" : "color-mix(in srgb, var(--term-bg) 80%, var(--term-fg) 20%)");
+    root.setProperty("--block-elevated", isLight ? "#fdf6e3" : "color-mix(in srgb, var(--term-bg) 92%, var(--term-fg) 8%)");
+    root.setProperty("--block-border", isLight ? "rgba(88, 110, 117, 0.22)" : "color-mix(in srgb, var(--term-fg) 14%, transparent)");
+    root.setProperty("--block-border-strong", isLight ? "rgba(88, 110, 117, 0.36)" : "color-mix(in srgb, var(--term-fg) 24%, transparent)");
+    root.setProperty("--block-muted", isLight ? "#657b83" : "color-mix(in srgb, var(--term-fg) 56%, var(--term-bg) 44%)");
+    root.setProperty("--block-accent", theme.blue || "#7aa2f7");
+    root.setProperty("--block-green", theme.green || "#9ece6a");
+    root.setProperty("--block-amber", theme.yellow || "#e0af68");
+    root.setProperty("--block-red", theme.red || "#f7768e");
     const palette = [
       theme.black, theme.red, theme.green, theme.yellow,
       theme.blue, theme.magenta, theme.cyan, theme.white,

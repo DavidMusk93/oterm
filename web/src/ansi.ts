@@ -1,4 +1,4 @@
-// Lightweight, fast ANSI SGR + carriage-return renderer for Warp Block Mode.
+// Lightweight, fast ANSI SGR + carriage-return + hyperlink renderer.
 // Produces crisp native DOM nodes with CSS-variable theme colors so text
 // reflows naturally at any mobile or desktop viewport width.
 
@@ -11,6 +11,7 @@ interface AnsiStyle {
   underline: boolean;
   strike: boolean;
   inverse: boolean;
+  link: string | null;
 }
 
 function defaultStyle(): AnsiStyle {
@@ -23,6 +24,7 @@ function defaultStyle(): AnsiStyle {
     underline: false,
     strike: false,
     inverse: false,
+    link: null,
   };
 }
 
@@ -43,13 +45,17 @@ function ansi256ToCss(n: number): string {
 
 function applySgr(style: AnsiStyle, params: number[]): void {
   if (params.length === 0) {
+    const link = style.link;
     Object.assign(style, defaultStyle());
+    style.link = link;
     return;
   }
   for (let i = 0; i < params.length; i++) {
     const p = params[i];
     if (p === 0) {
+      const link = style.link;
       Object.assign(style, defaultStyle());
+      style.link = link;
     } else if (p === 1) {
       style.bold = true;
     } else if (p === 2) {
@@ -104,39 +110,124 @@ function applySgr(style: AnsiStyle, params: number[]): void {
 }
 
 function isPlainStyle(s: AnsiStyle): boolean {
-  return !s.fg && !s.bg && !s.bold && !s.dim && !s.italic && !s.underline && !s.strike && !s.inverse;
+  return (
+    !s.fg &&
+    !s.bg &&
+    !s.bold &&
+    !s.dim &&
+    !s.italic &&
+    !s.underline &&
+    !s.strike &&
+    !s.inverse &&
+    !s.link
+  );
+}
+
+function isSafeHttpUrl(url: string): boolean {
+  return /^https?:\/\/[^\s"'<>]+$/i.test(url);
+}
+
+function applyBackspaces(line: string): string {
+  if (!line.includes("\x08")) return line;
+  const out: string[] = [];
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "\x08") {
+      if (out.length > 0) out.pop();
+    } else {
+      out.push(ch);
+    }
+  }
+  return out.join("");
 }
 
 /**
- * Normalizes carriage returns (`\r` without `\n`, used by spinners/progress bars)
- * and strips non-SGR control sequences while preserving SGR (`ESC[...m`).
+ * Normalizes carriage returns (`\r` without `\n`, used by spinners/progress bars),
+ * CSI erase-line sequences (`\x1b[2K`, `\x1b[0K`, `\x1b[K`), and backspaces (`\b`).
  */
-function normalizeTerminalLines(raw: string): string {
-  // Collapse `\r\n` to `\n` first.
-  const unified = raw.replace(/\r\n/g, "\n");
+export function normalizeTerminalLines(raw: string): string {
+  // Strip synchronized output markers (?2026h/l) and collapse `\r\n` to `\n`.
+  const unified = raw
+    .replace(/\x1b\[\?2026[hl]/g, "")
+    .replace(/\r\n/g, "\n");
   const rawLines = unified.split("\n");
   const resolved: string[] = [];
-  for (const line of rawLines) {
-    if (!line.includes("\r")) {
-      resolved.push(line);
-      continue;
-    }
-    // Keep the last non-empty overwrite segment on `\r` (progress bar behavior).
-    const parts = line.split("\r");
-    let chosen = "";
-    for (let i = parts.length - 1; i >= 0; i--) {
-      if (parts[i].length > 0) {
-        chosen = parts[i];
-        break;
+  for (let line of rawLines) {
+    // Handle CSI 2K (erase entire line): only replace with the trailing
+    // segment if it actually contains visible text (avoids wiping real output
+    // when cursor-movement sequences were stripped).
+    if (line.includes("\x1b[2K")) {
+      const idx = line.lastIndexOf("\x1b[2K");
+      const after = line.slice(idx + 4);
+      const afterVisible = after.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trim();
+      if (afterVisible.length > 0) {
+        line = after;
+      } else {
+        line = line.replace(/\x1b\[2K/g, "");
       }
     }
-    resolved.push(chosen);
+    if (line.includes("\x1b[0K") || line.includes("\x1b[K")) {
+      line = line.replace(/\x1b\[0?K/g, "");
+    }
+    if (line.includes("\r")) {
+      // Keep the last non-empty overwrite segment on `\r` (progress bar behavior).
+      const parts = line.split("\r");
+      let chosen = "";
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const stripped = parts[i].replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        if (stripped.length > 0) {
+          chosen = parts[i];
+          break;
+        }
+      }
+      line = chosen;
+    }
+    line = applyBackspaces(line);
+    resolved.push(line);
   }
   // Trim a single trailing empty line if the output ended with \n
   if (resolved.length > 1 && resolved[resolved.length - 1] === "") {
     resolved.pop();
   }
   return resolved.join("\n");
+}
+
+const URL_RE = /https?:\/\/[^\s<>"'`)\]}]+/g;
+
+function appendTextWithLinks(
+  parent: DocumentFragment | HTMLElement,
+  slice: string,
+  allowAutoLink: boolean
+): void {
+  if (!allowAutoLink || (!slice.includes("http://") && !slice.includes("https://"))) {
+    parent.appendChild(document.createTextNode(slice));
+    return;
+  }
+  URL_RE.lastIndex = 0;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  while ((match = URL_RE.exec(slice)) !== null) {
+    let url = match[0];
+    // Trim trailing punctuation like .,;:!?
+    while (url.length > 8 && /[.,;:!?]$/.test(url)) {
+      url = url.slice(0, -1);
+    }
+    if (match.index > lastIdx) {
+      parent.appendChild(document.createTextNode(slice.slice(lastIdx, match.index)));
+    }
+    const a = document.createElement("a");
+    a.className = "ansi-link";
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = url;
+    parent.appendChild(a);
+    lastIdx = match.index + url.length;
+    URL_RE.lastIndex = lastIdx;
+  }
+  if (lastIdx < slice.length) {
+    parent.appendChild(document.createTextNode(slice.slice(lastIdx)));
+  }
 }
 
 /** Renders an ANSI-encoded output string into a styled DocumentFragment. */
@@ -152,26 +243,36 @@ export function renderAnsiToFragment(raw: string): DocumentFragment {
     if (end <= chunkStart) return;
     const slice = text.slice(chunkStart, end);
     if (isPlainStyle(style)) {
-      frag.appendChild(document.createTextNode(slice));
-    } else {
-      const span = document.createElement("span");
-      span.textContent = slice;
-      const fg = style.inverse ? (style.bg || "var(--term-bg)") : style.fg;
-      const bg = style.inverse ? (style.fg || "var(--term-fg)") : style.bg;
-      if (fg) span.style.color = fg;
-      if (bg) span.style.backgroundColor = bg;
-      if (style.bold) span.style.fontWeight = "600";
-      if (style.dim) span.style.opacity = "0.65";
-      if (style.italic) span.style.fontStyle = "italic";
-      if (style.underline && style.strike) {
-        span.style.textDecoration = "underline line-through";
-      } else if (style.underline) {
-        span.style.textDecoration = "underline";
-      } else if (style.strike) {
-        span.style.textDecoration = "line-through";
-      }
-      frag.appendChild(span);
+      appendTextWithLinks(frag, slice, true);
+      return;
     }
+
+    const el = style.link ? document.createElement("a") : document.createElement("span");
+    if (style.link && el instanceof HTMLAnchorElement) {
+      el.className = "ansi-link";
+      el.href = style.link;
+      el.target = "_blank";
+      el.rel = "noopener noreferrer";
+      el.textContent = slice;
+    } else {
+      appendTextWithLinks(el, slice, true);
+    }
+
+    const fg = style.inverse ? (style.bg || "var(--term-bg)") : style.fg;
+    const bg = style.inverse ? (style.fg || "var(--term-fg)") : style.bg;
+    if (fg) el.style.color = fg;
+    if (bg) el.style.backgroundColor = bg;
+    if (style.bold) el.style.fontWeight = "600";
+    if (style.dim) el.style.opacity = "0.65";
+    if (style.italic) el.style.fontStyle = "italic";
+    if (style.underline && style.strike) {
+      el.style.textDecoration = "underline line-through";
+    } else if (style.underline) {
+      el.style.textDecoration = "underline";
+    } else if (style.strike) {
+      el.style.textDecoration = "line-through";
+    }
+    frag.appendChild(el);
   };
 
   while (i < text.length) {
@@ -201,16 +302,29 @@ export function renderAnsiToFragment(raw: string): DocumentFragment {
       } else if (next === 0x5d) {
         // OSC: ESC ] ... (BEL or ST)
         let j = i + 2;
+        let payloadEnd = j;
         while (j < text.length) {
           if (text.charCodeAt(j) === 0x07) {
+            payloadEnd = j;
             j += 1;
             break;
           }
           if (text.charCodeAt(j) === 0x1b && text.charCodeAt(j + 1) === 0x5c) {
+            payloadEnd = j;
             j += 2;
             break;
           }
           j++;
+          payloadEnd = j;
+        }
+        const oscPayload = text.slice(i + 2, payloadEnd);
+        // OSC 8;params;URI
+        if (oscPayload.startsWith("8;")) {
+          const secondSemi = oscPayload.indexOf(";", 2);
+          if (secondSemi !== -1) {
+            const uri = oscPayload.slice(secondSemi + 1).trim();
+            style.link = uri && isSafeHttpUrl(uri) ? uri : null;
+          }
         }
         i = j;
         chunkStart = i;
@@ -240,7 +354,7 @@ export function renderAnsiToFragment(raw: string): DocumentFragment {
   return frag;
 }
 
-/** Strips ANSI escape codes for clean plain-text clipboard copy. */
+/** Strips ANSI escape codes for clean plain-text clipboard copy and Content Reshape parsing. */
 export function stripAnsi(raw: string): string {
   const normalized = normalizeTerminalLines(raw);
   return normalized

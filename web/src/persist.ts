@@ -45,8 +45,12 @@ export interface SessionCacheEntry {
   savedAt: number;
 }
 
+let sharedDbPromise: Promise<IDBDatabase | null> | null = null;
+let savesSincePrune = 0;
+
 function openDb(): Promise<IDBDatabase | null> {
-  return new Promise((resolve) => {
+  if (sharedDbPromise) return sharedDbPromise;
+  sharedDbPromise = new Promise((resolve) => {
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
@@ -55,13 +59,31 @@ function openDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(STORE, { keyPath: "id" });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-      req.onblocked = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          sharedDbPromise = null;
+        };
+        db.onclose = () => {
+          sharedDbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        sharedDbPromise = null;
+        resolve(null);
+      };
+      req.onblocked = () => {
+        sharedDbPromise = null;
+        resolve(null);
+      };
     } catch {
+      sharedDbPromise = null;
       resolve(null); // private mode / indexedDB disabled: run without a cache
     }
   });
+  return sharedDbPromise;
 }
 
 function tx<T>(mode: IDBTransactionMode, fn: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | null> {
@@ -74,8 +96,8 @@ function tx<T>(mode: IDBTransactionMode, fn: (store: IDBObjectStore) => IDBReque
           const req = fn(t.objectStore(STORE));
           req.onsuccess = () => resolve(req.result ?? null);
           req.onerror = () => resolve(null);
-          t.oncomplete = () => db.close();
         } catch {
+          sharedDbPromise = null;
           resolve(null);
         }
       })
@@ -93,7 +115,11 @@ export async function loadSessionCache(id: string): Promise<SessionCacheEntry | 
 export async function saveSessionCache(entry: SessionCacheEntry): Promise<void> {
   if (entry.data.length > MAX_CACHE_BYTES) return;
   await tx("readwrite", (s) => s.put(entry));
-  await pruneSessionCache();
+  savesSincePrune += 1;
+  if (savesSincePrune >= 5) {
+    savesSincePrune = 0;
+    await pruneSessionCache();
+  }
 }
 
 export async function dropSessionCache(id: string): Promise<void> {
@@ -102,6 +128,8 @@ export async function dropSessionCache(id: string): Promise<void> {
 
 /** Keeps the newest MAX_ENTRIES entries; stale/corrupt rows are removed. */
 async function pruneSessionCache(): Promise<void> {
+  const keys = await tx<IDBValidKey[]>("readonly", (s) => s.getAllKeys());
+  if (!keys || keys.length <= MAX_ENTRIES) return;
   const all = await tx<SessionCacheEntry[]>("readonly", (s) => s.getAll());
   if (!all || all.length <= MAX_ENTRIES) return;
   const now = Date.now();
