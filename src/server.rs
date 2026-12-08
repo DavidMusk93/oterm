@@ -6,7 +6,7 @@ use crate::metrics::MobileKeyMetrics;
 use crate::protocol::{
     decode_client_frame, encode_json_frame, encode_output, encode_pong, encode_snapshot,
     AuthLockPayload, ClientFrame, ContextPayload, ErrorPayload, SessionInfo, OP_AUTH_LOCK,
-    OP_BLOCK_EVENT, OP_BLOCK_SYNC, OP_COMPLETE_RES, OP_CONTEXT, OP_ERROR, OP_SESSION,
+    OP_BLOCK_EVENT, OP_BLOCK_SYNC, OP_COMPLETE_INDEX, OP_COMPLETE_RES, OP_CONTEXT, OP_ERROR, OP_SESSION,
 };
 use crate::ringbuf::ReplaySlice;
 use crate::session::{normalize_session_name, SessionManager, TerminalSession};
@@ -1116,9 +1116,29 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                             .as_ref()
                             .map_or(false, |g| g.session.id == sid);
                         if same_session && last_context.as_ref() != Some(&payload) {
+                            let need_index = last_context
+                                .as_ref()
+                                .map_or(true, |prev| {
+                                    prev.cwd != payload.cwd || prev.git_branch != payload.git_branch
+                                });
                             let frame = encode_json_frame(OP_CONTEXT, &payload);
                             if ws_tx.send(Message::Binary(frame)).await.is_err() {
                                 break;
+                            }
+                            if need_index {
+                                let engine = Arc::clone(&state.completer);
+                                let tx = bg_tx.clone();
+                                let cwd_path = std::path::PathBuf::from(&payload.cwd);
+                                tokio::spawn(async move {
+                                    if let Ok(idx) = tokio::task::spawn_blocking(move || {
+                                        engine.build_index(&cwd_path)
+                                    })
+                                    .await
+                                    {
+                                        let idx_frame = encode_json_frame(OP_COMPLETE_INDEX, &idx);
+                                        let _ = tx.send(BgMsg::Frame(idx_frame));
+                                    }
+                                });
                             }
                             last_context = Some(payload);
                         }

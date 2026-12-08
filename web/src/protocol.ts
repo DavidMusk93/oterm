@@ -19,6 +19,7 @@ export const OP_COMPLETE_RES = 0x17;
 export const OP_CONTEXT = 0x18;
 export const OP_BLOCK_SYNC = 0x19;
 export const OP_BLOCK_EVENT = 0x1A;
+export const OP_COMPLETE_INDEX = 0x1B;
 
 export const SNAPSHOT_FLAG_FULL_RESET = 0x01;
 
@@ -82,6 +83,13 @@ export type BlockEvent =
   | { kind: "block_finish"; id: number; exit_code: number; finished_at_ms: number }
   | { kind: "tui_detected"; id: number };
 
+export interface CompleteIndexPayload {
+  cwd: string;
+  entries: Array<[string, boolean]>;
+  git_refs: string[];
+  history: string[];
+}
+
 export type ServerFrame =
   | { type: "output"; endSeq: bigint; data: Uint8Array }
   | { type: "snapshot"; endSeq: bigint; fullReset: boolean; data: Uint8Array }
@@ -90,6 +98,7 @@ export type ServerFrame =
   | { type: "auth_lock"; reason: string; ttl: number }
   | { type: "error"; code: string; message: string }
   | { type: "complete_res"; seq: number; items: CompletionItem[] }
+  | { type: "complete_index"; payload: CompleteIndexPayload }
   | { type: "context"; info: ContextInfo }
   | { type: "block_sync"; payload: BlockSyncPayload }
   | { type: "block_event"; event: BlockEvent };
@@ -231,6 +240,10 @@ export function decodeServerFrame(buffer: ArrayBuffer): ServerFrame | null {
     case OP_BLOCK_EVENT: {
       const event = JSON.parse(textDecoder.decode(bytes.subarray(1))) as BlockEvent;
       return { type: "block_event", event };
+    }
+    case OP_COMPLETE_INDEX: {
+      const payload = JSON.parse(textDecoder.decode(bytes.subarray(1))) as CompleteIndexPayload;
+      return { type: "complete_index", payload };
     }
     default:
       return null;

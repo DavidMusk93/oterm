@@ -4,6 +4,7 @@
 // or shrinking the viewport.
 
 import type { CompletionItem } from "./protocol";
+import type { LocalCompleter } from "./local_complete";
 
 export interface WarpInputCallbacks {
   onSubmitCommand: (cmd: string) => void;
@@ -32,6 +33,7 @@ export class WarpInputBar {
 
   // Completion state
   private acEnabled = localStorage.getItem("oterm_ac_enabled") !== "0";
+  private localCompleter: LocalCompleter | null = null;
   private completeSeq = 0;
   private completeTimer: number | null = null;
   private completions: CompletionItem[] = [];
@@ -151,6 +153,10 @@ export class WarpInputBar {
     if (!next) this.closeCompletions();
   }
 
+  public setLocalCompleter(lc: LocalCompleter): void {
+    this.localCompleter = lc;
+  }
+
   public tryAcceptSelected(): boolean {
     if (this.completions.length === 0) return false;
     const item = this.completions[this.selectedIdx];
@@ -243,12 +249,22 @@ export class WarpInputBar {
       this.closeCompletions();
       return;
     }
-    // Instant 0ms local history suggestions while waiting for server response
-    const local = this.matchLocalHistory(this.getCurrentPrefix());
-    if (local.length > 0 && this.completions.length === 0) {
+    const prefix = this.getCurrentPrefix();
+    // Instant 0ms Zero-RTT local completion (cwd files + git refs + CLI graph + history)
+    const local = this.localCompleter
+      ? this.localCompleter.complete(prefix, 8)
+      : this.matchLocalHistory(prefix);
+    if (local.length > 0) {
       this.completions = local;
       this.selectedIdx = 0;
       this.renderCompletions();
+      // Skip server round-trip completely when local index already covers this query
+      if (this.localCompleter && local.length >= 3 && !this.localCompleter.needsServerFallback(prefix)) {
+        return;
+      }
+    } else if (this.localCompleter && !this.localCompleter.needsServerFallback(prefix)) {
+      this.closeCompletions();
+      return;
     }
     this.completeTimer = window.setTimeout(() => {
       this.completeTimer = null;

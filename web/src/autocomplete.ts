@@ -1,5 +1,6 @@
 import type { Terminal } from "@xterm/xterm";
 import type { CompletionItem } from "./protocol";
+import type { LocalCompleter } from "./local_complete";
 
 export interface AutocompleteCallbacks {
   onRequest: (seq: number, line: string) => void;
@@ -51,6 +52,11 @@ export class AutocompleteController {
   private cachedItems: CompletionItem[] = [];
   private lastTypedAtMs = 0;
   private metrics: CellMetrics | null = null;
+  private localCompleter: LocalCompleter | null = null;
+
+  public setLocalCompleter(lc: LocalCompleter): void {
+    this.localCompleter = lc;
+  }
 
   constructor(
     term: Terminal,
@@ -260,6 +266,27 @@ export class AutocompleteController {
     // Only query autocomplete after recent user typing, never on background output streams
     if (Date.now() - this.lastTypedAtMs > TYPING_WINDOW_MS) {
       return;
+    }
+    // Zero-RTT local completion: paint immediately (<1ms) without waiting for debounce or WAN RTT!
+    const cmd = this.extractCurrentCommand();
+    if (!cmd || cmd.trim().length === 0) {
+      this.lastRequestedLine = "";
+      this.items = [];
+      this.hide();
+      return;
+    }
+    if (this.localCompleter) {
+      const localItems = this.localCompleter.complete(cmd, MAX_VISIBLE_ITEMS);
+      if (localItems.length > 0) {
+        this.items = localItems;
+        this.selectedIdx = 0;
+        this.render();
+      }
+      // Skip server RTT completely when local index already has rich matches and no nested path is typed
+      if (localItems.length >= 3 && !this.localCompleter.needsServerFallback(cmd)) {
+        this.lastRequestedLine = cmd;
+        return;
+      }
     }
     this.scheduleQuery();
   }

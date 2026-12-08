@@ -22,6 +22,7 @@ import {
 import { copyTextToClipboard } from "./clipboard";
 import { initMobileSupport, initTouchScroll, type MobileController } from "./mobile";
 import { AutocompleteController } from "./autocomplete";
+import { LocalCompleter } from "./local_complete";
 import { LocalEchoOverlay, isInteractiveShell } from "./local_echo";
 import {
   MAX_CACHE_BYTES,
@@ -100,6 +101,7 @@ class OtermApp {
   private warpInput!: WarpInputBar;
   private mobile!: MobileController;
   private autocomplete!: AutocompleteController;
+  private localCompleter = new LocalCompleter();
   private localEcho!: LocalEchoOverlay;
   private userRenderMode: "blocks" | "raw" =
     localStorage.getItem(RENDER_MODE_STORAGE_KEY) === "blocks" ? "blocks" : "raw";
@@ -432,12 +434,15 @@ class OtermApp {
           this.sendInput(inputToSend);
         },
         onRecordCommand: (cmd) => {
+          this.localCompleter.recordCommand(cmd);
           if (this.ws && this.ws.readyState === WebSocket.OPEN && this.activeSessionId) {
             this.ws.send(encodeCmdRecord(cmd));
           }
         },
       }
     );
+    this.autocomplete.setLocalCompleter(this.localCompleter);
+    this.warpInput.setLocalCompleter(this.localCompleter);
 
     // Finger drags drive tmux copy-mode when tmux owns the mouse (see the
     // project-level `mouse on` config): a swipe then scrolls 100k lines of
@@ -2003,6 +2008,10 @@ class OtermApp {
           } else {
             this.autocomplete.onResponse(frame.seq, frame.items);
           }
+          break;
+        case "complete_index":
+          if (this.attachedSessionId !== this.activeSessionId) break;
+          this.localCompleter.updateIndex(frame.payload);
           break;
         case "context": {
           if (this.attachedSessionId !== this.activeSessionId) break;

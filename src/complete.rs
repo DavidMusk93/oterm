@@ -34,6 +34,19 @@ pub struct CompletionResponse {
     pub items: Vec<CompletionItem>,
 }
 
+/// Compact per-cwd completion index pushed proactively to the browser so
+/// interactive typing completes in <2ms with zero network RTT.
+#[derive(Debug, Clone, Serialize)]
+pub struct CompleteIndexPayload {
+    pub cwd: String,
+    /// Current directory entries: (name, is_dir), capped at 250.
+    pub entries: Vec<(String, bool)>,
+    /// Git local/remote branches for the repo containing cwd, capped at 100.
+    pub git_refs: Vec<String>,
+    /// Top frecency/recent shell commands, capped at 120.
+    pub history: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedHistoryRecord {
     cmd: String,
@@ -252,6 +265,59 @@ impl CompletionEngine {
             {
                 let _ = writeln!(file, "{line}");
             }
+        }
+    }
+
+    /// Builds a compact browser-side completion index for `cwd` (reusing warm
+    /// caches) so the frontend can serve instant 0-RTT autocomplete.
+    pub fn build_index(&self, cwd: &Path) -> CompleteIndexPayload {
+        let entries: Vec<(String, bool)> = self
+            .load_dir_entries_cached(cwd)
+            .map(|list| {
+                list.iter()
+                    .take(250)
+                    .map(|e| (e.name.clone(), e.is_dir))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let git_refs: Vec<String> = find_git_dir(cwd)
+            .map(|gd| {
+                self.load_git_refs_cached(&gd)
+                    .iter()
+                    .take(100)
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let now = now_unix_secs();
+        let cwd_str = cwd.to_string_lossy().to_string();
+        let history: Vec<String> = self
+            .history
+            .read()
+            .map(|hist| {
+                let mut scored: Vec<(f64, &str)> = hist
+                    .entries
+                    .values()
+                    .map(|e| {
+                        let age_days = (now.saturating_sub(e.last_ts) as f64) / 86400.0;
+                        let recency = (0.5_f64).powf(age_days / HALF_LIFE_DAYS);
+                        let cwd_boost = if e.cwds.contains(&cwd_str) { 2.0 } else { 1.0 };
+                        let score = (e.count as f64).ln_1p() * recency * cwd_boost + recency;
+                        (score, e.cmd.as_str())
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                scored.into_iter().take(120).map(|(_, s)| s.to_string()).collect()
+            })
+            .unwrap_or_default();
+
+        CompleteIndexPayload {
+            cwd: cwd_str,
+            entries,
+            git_refs,
+            history,
         }
     }
 
