@@ -153,19 +153,23 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
       const candidateMax = Math.max(h, winH);
       if (candidateMax > baselineH) {
         baselineH = candidateMax;
-      } else if (!editableFocused && vkRectH === 0 && Math.abs(h - winH) <= 24) {
-        // Browser chrome (address bar / bottom toolbar) reappearing after scroll
-        // can reduce innerHeight by 60–120px. When no editable input is focused
-        // and VirtualKeyboard reports 0, recalibrate baselineH downward so
-        // softKeyboardVisible can NEVER wedge at `true`.
+      } else if (
+        !editableFocused &&
+        vkRectH === 0 &&
+        baselineH - candidateMax > 0 &&
+        baselineH - candidateMax <= 120 &&
+        candidateMax >= Math.round(window.screen.availHeight * 0.72)
+      ) {
+        // Only recalibrate downward for small browser-chrome shifts (<=120px,
+        // e.g. URL bar reappearing) — NEVER for a 250–380px soft keyboard!
         baselineH = candidateMax;
       }
     }
 
     const vvShrink = Math.max(0, baselineH - h);
     const kbHeight = Math.max(vkRectH, vvShrink);
-    const openThreshold = Math.max(140, Math.round(baselineH * 0.2));
-    const closeThreshold = Math.max(90, Math.round(baselineH * 0.13));
+    const openThreshold = 130;
+    const closeThreshold = 80;
 
     if (!softKeyboardVisible && kbHeight >= openThreshold) {
       softKeyboardVisible = true;
@@ -177,9 +181,7 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
     }
   };
 
-  // Safety net: if all editable inputs lose focus and the viewport doesn't
-  // fire a resize event (or browser chrome shifted baselineH), reconcile after
-  // keyboard-close animation settles so state never wedges.
+  // Gentle safety net after focusout settles (800ms, well after keyboard close animation)
   document.addEventListener("focusout", () => {
     if (focusOutRecalTimer !== null) window.clearTimeout(focusOutRecalTimer);
     focusOutRecalTimer = window.setTimeout(() => {
@@ -192,7 +194,7 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
           updateSoftKeyboardState(w, h);
         }
       }
-    }, 380);
+    }, 800);
   });
 
   const applyViewport = () => {

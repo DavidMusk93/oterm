@@ -449,15 +449,8 @@ class OtermApp {
     // history instead of doing nothing.
     initTouchScroll({
       element: document.getElementById("terminal-wrap")!,
-      mouseMode: () => {
-        if (this.effectiveRenderMode !== "raw") return false;
-        if (this.view.term.modes.mouseTrackingMode === "none") return false;
-        // Prefer 0-RTT browser-native compositor scrolling whenever xterm already
-        // has local scrollback and we are not inside a fullscreen TUI. Only forward
-        // SGR wheel reports to remote tmux when in an interactive TUI or when local
-        // scrollback is empty (e.g. reaching deeper tmux history right after attach).
-        return this.ctxAltScreen || this.view.term.buffer.active.baseY === 0;
-      },
+      mouseMode: () =>
+        this.effectiveRenderMode === "raw" && this.view.term.modes.mouseTrackingMode !== "none",
       cellSize: () => {
         const screen = document.querySelector<HTMLElement>(".xterm-screen");
         const term = this.view.term;
@@ -607,32 +600,33 @@ class OtermApp {
     const isMobileKeyboardOpenNow = (): boolean => {
       // 1. Authoritative physical signal: viewport shrank or VirtualKeyboard is visible.
       if (this.mobile.isSoftKeyboardVisible()) return true;
-      // 2. If this device has previously shrunk the viewport when opening a soft
-      //    keyboard, a full-height viewport means the keyboard is CLOSED.
-      if (this.mobile.hasSeenSoftKeyboard()) {
+      // 2. Grace window right after an explicit open tap while the OS keyboard animates in.
+      const withinOpenAnim = Date.now() - this.lastKbdOpenAtMs < 450;
+      const isFocused =
+        this.effectiveRenderMode === "blocks"
+          ? !!warpInputEl && document.activeElement === warpInputEl
+          : this.view.isMobileKeyboardOpen() &&
+            document.activeElement === this.view.getHelperTextarea();
+      if (withinOpenAnim) return isFocused;
+      // 3. On phones or any device where we have observed a soft keyboard
+      //    shrinking the viewport, a full-height viewport means the keyboard is CLOSED.
+      const isPhoneViewport = Math.min(window.screen.width, window.screen.height) <= 500;
+      if (this.mobile.hasSeenSoftKeyboard() || isPhoneViewport) {
         return false;
       }
-      // 3. Fallback before first observed viewport shrink (or floating keyboard /
-      //    hardware Bluetooth keyboard): trust active focus state on the active surface.
-      return this.effectiveRenderMode === "blocks"
-        ? !!warpInputEl && document.activeElement === warpInputEl
-        : this.view.isMobileKeyboardOpen() &&
-            document.activeElement === this.view.getHelperTextarea();
+      // 4. Fallback for tablets with hardware Bluetooth keyboards where viewport never shrinks.
+      return isFocused;
     };
 
     // Snapshot true keyboard state on pointerdown BEFORE mobile browsers can fire blur
-    // between pointerdown and click. Only call e.preventDefault() when the keyboard is
-    // currently OPEN (to prevent premature blur); when CLOSED, leave pointerdown untouched
-    // so iOS Safari / Android WebView preserves clean user-gesture activation for focus().
+    // between pointerdown/touchstart and click (prevents close-tap from immediately re-opening).
     let kbdOpenAtPress = false;
     let kbdPressAtMs = 0;
     topKbdBtn.addEventListener("pointerdown", (e) => {
       if (window.matchMedia("(pointer: coarse)").matches) {
         kbdOpenAtPress = isMobileKeyboardOpenNow();
         kbdPressAtMs = Date.now();
-        if (kbdOpenAtPress) {
-          e.preventDefault();
-        }
+        e.preventDefault();
       }
     });
     topKbdBtn.addEventListener("click", () => {

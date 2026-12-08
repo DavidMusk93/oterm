@@ -153,14 +153,6 @@ export function wantsWebgl(): boolean {
   } catch {
     // ignore malformed query strings
   }
-  // On mobile/touch devices (high DPR 2x–3x, frequent backgrounding/keyboard
-  // resize), xterm's WebGL2 renderer can render blank canvases; the DOM renderer
-  // is rock-solid and fast on small mobile grids (~40x30). (?gl=1 overrides.)
-  try {
-    if (window.matchMedia("(pointer: coarse)").matches) return false;
-  } catch {
-    // ignore
-  }
   try {
     if (localStorage.getItem(GL_DISABLED_KEY) === "1") return false;
   } catch {
@@ -615,8 +607,10 @@ export class OtermView {
     }
 
     this.appliedSeq = endSeq;
-    // Fast path for interactive typing / small chunks: zero-delay direct write
-    if (this.writeQueue.length === 0 && data.length <= SLICE_SIZE) {
+    // Fast path for interactive typing, small chunks, AND fullReset snapshots:
+    // write atomically in one shot so a reconnect/snapshot never flashes blank
+    // or tears across multiple animation frames.
+    if (fullReset || (this.writeQueue.length === 0 && data.length <= SLICE_SIZE)) {
       const len = data.length;
       const epoch = this.sessionEpoch;
       this.inFlightWrites += 1;
