@@ -20,7 +20,7 @@ import {
   type ReshapeKind,
 } from "./reshape";
 import { copyTextToClipboard } from "./clipboard";
-import { initMobileSupport, initTouchScroll, type MobileController } from "./mobile";
+import { initMobileSupport, initTouchScroll, type MobileController, type TouchScrollController } from "./mobile";
 import { AutocompleteController } from "./autocomplete";
 import { LocalCompleter } from "./local_complete";
 import { LocalEchoOverlay, isInteractiveShell } from "./local_echo";
@@ -99,6 +99,11 @@ class OtermApp {
   private view!: OtermView;
   private warpBlocks!: WarpBlocksView;
   private warpInput!: WarpInputBar;
+  private touchScroll: TouchScrollController | null = null;
+  /// True while touch scrolling has handed off into tmux copy-mode (past the
+  /// top of the local buffer). Locally the viewport then sits at the bottom,
+  /// so the history pill / ↓ Latest FAB must key off this, not scroll state.
+  private serverScrollEngaged = false;
   private mobile!: MobileController;
   private autocomplete!: AutocompleteController;
   private localCompleter = new LocalCompleter();
@@ -331,10 +336,7 @@ class OtermApp {
       },
       onOpenSearch: () => this.openSearch(),
       onScrollStateChange: (state) => {
-        this.stickyPill.classList.toggle("hidden", state.atBottom);
-        if (!state.atBottom) {
-          this.stickyLinesText.textContent = `↑ ${state.linesAbove} lines above`;
-        }
+        this.syncStickyPill(state.atBottom, state.linesAbove);
       },
       transformStickyModifiers: (data) => this.mobile.transformInput(data),
       onKeyDown: (ev) => (this.autocomplete ? this.autocomplete.handleKeyDown(ev) : true),
@@ -444,10 +446,12 @@ class OtermApp {
     this.autocomplete.setLocalCompleter(this.localCompleter);
     this.warpInput.setLocalCompleter(this.localCompleter);
 
-    // Finger drags drive tmux copy-mode when tmux owns the mouse (see the
-    // project-level `mouse on` config): a swipe then scrolls 100k lines of
-    // history instead of doing nothing.
-    initTouchScroll({
+    // Finger drags scroll the LOCAL xterm buffer first (1:1 px, zero network
+    // — the buffer already holds the 8000-line attach snapshot plus everything
+    // streamed since). Only past the top of that buffer, or in alt-screen TUIs
+    // with no local scrollback, does the touch layer hand off to SGR wheel
+    // reports for tmux copy-mode (see initTouchScroll in mobile.ts).
+    this.touchScroll = initTouchScroll({
       element: document.getElementById("terminal-wrap")!,
       mouseMode: () =>
         this.effectiveRenderMode === "raw" && this.view.term.modes.mouseTrackingMode !== "none",
@@ -457,6 +461,22 @@ class OtermApp {
         if (!screen || !term.cols || !term.rows) return { width: 0, height: 0 };
         const r = screen.getBoundingClientRect();
         return { width: r.width / term.cols, height: r.height / term.rows };
+      },
+      localScroll: () => {
+        if (this.effectiveRenderMode !== "raw") return null;
+        if (!this.view.localScrollAvailable()) return null;
+        const view = this.view;
+        return {
+          scrollByPx: (px) => view.scrollLocalByPx(px),
+          atTop: () => view.localAtTop(),
+          atBottom: () => view.localAtBottom(),
+          snapToBottom: () => view.scrollToBottom(),
+        };
+      },
+      onServerScrollEngaged: (engaged) => {
+        this.serverScrollEngaged = engaged;
+        const linesAbove = this.view?.scrollBackLines() ?? 0;
+        this.syncStickyPill(linesAbove <= 1, linesAbove);
       },
       onWheel: (up, col, row, count = 1) => {
         // SGR mouse wheel reports (button 64 = up, 65 = down); batch multiple
@@ -675,6 +695,10 @@ class OtermApp {
     this.scrollFab.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      // ↓ Latest means live: stop any touch momentum and unwind tmux
+      // copy-mode if a past-the-buffer hand-off entered it.
+      this.touchScroll?.cancelScroll();
+      this.touchScroll?.returnToLive();
       this.view.scrollToBottom();
       if (!window.matchMedia("(pointer: coarse)").matches) {
         this.view.focus();
@@ -2427,8 +2451,36 @@ class OtermApp {
     }
   }
 
+  /**
+   * History pill (with the ↓ Latest FAB inside it) visibility. Shown when
+   * scrolled up locally OR when touch scrolling handed off into tmux
+   * copy-mode — in the latter state the local viewport is snapped to the
+   * bottom, so scroll state alone would hide the only affordance that
+   * unwinds copy-mode.
+   */
+  private syncStickyPill(atBottom: boolean, linesAbove: number): void {
+    const show = !atBottom || this.serverScrollEngaged;
+    this.stickyPill.classList.toggle("hidden", !show);
+    if (this.serverScrollEngaged) {
+      this.stickyLinesText.textContent = "↑ tmux history";
+    } else if (!atBottom) {
+      this.stickyLinesText.textContent = `↑ ${linesAbove} lines above`;
+    }
+  }
+
   private sendInput(data: string): void {
     if (!this.authenticated) return;
+    // Typing means "live": if touch scrolling handed off into tmux copy-mode
+    // (past the top of the local buffer), unwind it first so keystrokes land
+    // in the live pane, not in copy-mode. Wheel reports themselves (ours or
+    // xterm's own desktop-wheel forwarding) are exempt — they ARE the unwind.
+    if (
+      this.touchScroll &&
+      !data.startsWith("\x1b[<64;") &&
+      !data.startsWith("\x1b[<65;")
+    ) {
+      this.touchScroll.returnToLive();
+    }
     if (this.followingPane && document.visibilityState === "visible") {
       this.fitSessionToScreen();
     }

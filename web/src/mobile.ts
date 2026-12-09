@@ -528,7 +528,7 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
 }
 
 /**
- * Touch-drag scrolling for the terminal.
+ * Touch-drag scrolling for the terminal — local-first, like a native app.
  *
  * Why this exists: once tmux owns the mouse (project config `mouse on`, so the
  * client is in mouse-tracking mode after the snapshot preamble), xterm stops
@@ -536,12 +536,42 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
  * mouse events, which it only does for wheel/trackpad input. A real swipe on a
  * phone therefore did nothing at all (measured: `#{pane_in_mode}` stayed 0).
  *
- * The fix is to own the gesture here: a >=10 px vertical drag is converted into
- * SGR wheel reports, exactly what a mouse wheel would have produced, so tmux's
- * WheelUpPane binding enters copy-mode and the 100k-line history is reachable
- * with a finger. Taps are untouched (no drag => no interception), and the
- * browser's own scrolling is suppressed only while a drag is in progress.
+ * The first fix converted every swipe into SGR wheel reports for tmux. That
+ * works, but every step is a network round-trip (phone → server → tmux
+ * copy-mode repaint → snapshot delta → repaint), quantized to tmux's 5-line
+ * wheel unit and capped at a few reports per frame. On a phone browser that
+ * reads as laggy, steppy, "really hard" scrolling — even though the lines are
+ * already sitting in the local xterm buffer (the attach snapshot carries
+ * 8000 lines of history and xterm keeps 8000 lines of scrollback on mobile).
+ *
+ * The fix is to scroll the local buffer first, exactly like a native app
+ * scrolling a list it already has in memory:
+ *
+ *   finger drag ──► local `.xterm-viewport` scrollTop (1:1 px, no WS at all)
+ *        │
+ *        ├─ hits top of local buffer, still dragging into history
+ *        │     └─► hand off ONCE to tmux wheel reports (snap viewport to the
+ *        │         live bottom first so tmux's copy-mode repaint lands right)
+ *        ├─ alt-screen TUI (no local scrollback)
+ *        │     └─► wheel reports for the whole gesture (previous behaviour)
+ *        └─ flick release ──► local momentum animation of scrollTop; only a
+ *              flick that runs past the top of the buffer converts its
+ *              remaining velocity into (decaying) wheel reports.
+ *
+ * Returning to the bottom locally unwinds any server-side copy-mode entry:
+ * we count the net wheel-up reports handed off and send exactly that many
+ * wheel-downs, so tmux exits copy-mode instead of freezing the live screen.
+ * `returnToLive()` exposes the same unwind for the ↓ Latest FAB and for
+ * typing (typing means "live").
  */
+export interface LocalScrollSurface {
+  /** Scrolls by px (positive = toward live/newer); returns px actually applied. */
+  scrollByPx: (px: number) => number;
+  atTop: () => boolean;
+  atBottom: () => boolean;
+  snapToBottom: () => void;
+}
+
 export interface TouchScrollOptions {
   element: HTMLElement;
   /** True when the terminal is in mouse-tracking mode (i.e. tmux owns the mouse). */
@@ -550,22 +580,60 @@ export interface TouchScrollOptions {
   cellSize: () => { width: number; height: number };
   /** Sends one wheel report: `up` = earlier lines. */
   onWheel: (up: boolean, col: number, row: number, count?: number) => void;
+  /**
+   * Local-buffer scrolling surface, or null when local scrolling is not
+   * available right now (alt-screen buffer, blocks render mode, …).
+   */
+  localScroll?: () => LocalScrollSurface | null;
+  /**
+   * Fires on transitions of server-side (tmux copy-mode) engagement: true
+   * after a past-the-buffer hand-off sends wheel-ups, false once they are
+   * unwound. Lets the UI keep its "↓ Latest" affordance visible in exactly
+   * that state — locally the viewport sits at the bottom (it was snapped
+   * there for the hand-off), so scroll-state alone would hide it.
+   */
+  onServerScrollEngaged?: (engaged: boolean) => void;
 }
 
-export function initTouchScroll(opts: TouchScrollOptions): () => void {
+export interface TouchScrollController {
+  /** Removes all touch listeners and cancels any running momentum. */
+  dispose: () => void;
+  /** Cancels momentum and unwinds tmux copy-mode if this gesture layer entered it. */
+  cancelScroll: () => void;
+  /** Unwinds tmux copy-mode (net wheel-downs) if server scrolling was engaged. */
+  returnToLive: () => void;
+}
+
+type ScrollMode = "undecided" | "local" | "server" | "none";
+
+export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController {
   const { element } = opts;
   const DRAG_START_PX = 10;
   let startY = 0;
   let lastY = 0;
   let lastMoveTs = 0;
-  let velocity = 0; // px per ms
+  let velocity = 0; // finger velocity, px per ms (+ = finger moving down)
   let dragging = false;
-  let acc = 0;
+  let mode: ScrollMode = "undecided";
+  let local: LocalScrollSurface | null = null;
+  let acc = 0; // server-mode accumulator, in desired scrollTop px (negative = history)
   let cachedCell = { width: 0, height: 0 };
   let cachedRect: DOMRect | null = null;
   let lastCol = 1;
   let lastRow = 1;
   let momentumRaf: number | null = null;
+  let localMomentumRaf: number | null = null;
+  /// Net wheel-up reports sent to tmux by hand-off/server mode. Returning to
+  /// the live bottom must send exactly this many wheel-downs back.
+  let serverNet = 0;
+  let serverEngaged = false;
+  const notifyEngagement = () => {
+    const engaged = serverNet > 0;
+    if (engaged !== serverEngaged) {
+      serverEngaged = engaged;
+      opts.onServerScrollEngaged?.(engaged);
+    }
+  };
 
   const cancelMomentum = () => {
     if (momentumRaf !== null) {
@@ -573,10 +641,55 @@ export function initTouchScroll(opts: TouchScrollOptions): () => void {
       momentumRaf = null;
     }
   };
+  const cancelLocalMomentum = () => {
+    if (localMomentumRaf !== null) {
+      window.cancelAnimationFrame(localMomentumRaf);
+      localMomentumRaf = null;
+    }
+  };
+  const cancelScroll = () => {
+    cancelMomentum();
+    cancelLocalMomentum();
+  };
+
+  const returnToLive = () => {
+    if (serverNet <= 0) return;
+    const net = serverNet;
+    serverNet = 0;
+    notifyEngagement();
+    cancelMomentum();
+    if (opts.mouseMode()) {
+      opts.onWheel(false, lastCol, lastRow, net);
+    }
+  };
 
   const emitLines = (up: boolean, count: number, col: number, row: number) => {
     if (count <= 0) return;
     opts.onWheel(up, col, row, count);
+    serverNet += up ? count : -count;
+    notifyEngagement();
+  };
+
+  /**
+   * Converts a desired local scroll delta (px, + = toward live) into tmux
+   * wheel reports. Each SGR report scrolls 5 lines in tmux copy-mode, so one
+   * report per ~4.5 cells keeps visual distance ~1:1 without skipping blocks
+   * of history. Used only past the top of the local buffer (or wholesale in
+   * alt-screen, where there is no local buffer to scroll).
+   */
+  const emitServerDelta = (deltaPx: number, col: number, row: number) => {
+    const { height } = cachedCell;
+    if (height <= 0) return;
+    acc += deltaPx;
+    const step = Math.max(44, height * 4.5);
+    const steps = Math.trunc(Math.abs(acc) / step);
+    if (steps > 0) {
+      const up = acc < 0; // wanting older lines
+      acc -= (up ? -1 : 1) * steps * step;
+      lastCol = col;
+      lastRow = row;
+      emitLines(up, Math.min(steps, 3), col, row);
+    }
   };
 
   const startMomentum = () => {
@@ -593,13 +706,13 @@ export function initTouchScroll(opts: TouchScrollOptions): () => void {
     const tick = (now: number) => {
       const dt = Math.min(32, Math.max(1, now - prevTs));
       prevTs = now;
-      mAcc += vel * dt;
+      mAcc += -vel * dt; // finger velocity -> scrollTop delta (down-finger = history)
       // Smooth exponential friction (~0.88 per 16ms frame)
       vel *= Math.pow(0.88, dt / 16);
       const steps = Math.trunc(Math.abs(mAcc) / step);
       if (steps > 0) {
-        const up = mAcc > 0;
-        mAcc -= (up ? 1 : -1) * steps * step;
+        const up = mAcc < 0;
+        mAcc -= (up ? -1 : 1) * steps * step;
         emitLines(up, Math.min(steps, 2), lastCol, lastRow);
       }
       if (Math.abs(vel) >= 0.12 && opts.mouseMode()) {
@@ -611,6 +724,49 @@ export function initTouchScroll(opts: TouchScrollOptions): () => void {
     momentumRaf = window.requestAnimationFrame(tick);
   };
 
+  const startLocalMomentum = () => {
+    cancelLocalMomentum();
+    // Capture the surface: stop() nulls `local` for the next gesture, but the
+    // momentum frames below must keep scrolling the surface they started on.
+    const surf = local;
+    if (!surf) return;
+    // No velocity cap and no 5-line quantization: this is the native-app
+    // flick. scrollTop moves on rAF exactly like a compositor scroll, with
+    // exponential friction, until it settles or hits a buffer boundary.
+    let vel = -velocity; // scrollTop velocity px/ms (+ toward live)
+    if (Math.abs(vel) < 0.25) return;
+    let prevTs = performance.now();
+    const tick = (now: number) => {
+      const dt = Math.min(50, Math.max(1, now - prevTs));
+      prevTs = now;
+      const delta = vel * dt;
+      const applied = surf.scrollByPx(delta);
+      vel *= Math.pow(0.95, dt / 16);
+      if (Math.abs(applied - delta) > 0.5) {
+        // Boundary hit with momentum to spare.
+        localMomentumRaf = null;
+        if (delta < 0 && surf.atTop() && opts.mouseMode()) {
+          // Flicked past the oldest local line: hand the remaining velocity
+          // to tmux (snap to live bottom first so its repaint lands right).
+          surf.snapToBottom();
+          if (local === surf) local = null;
+          mode = "server";
+          velocity = Math.max(-2.2, Math.min(2.2, -vel));
+          startMomentum();
+        } else if (delta > 0 && surf.atBottom()) {
+          returnToLive();
+        }
+        return;
+      }
+      if (Math.abs(vel) >= 0.05) {
+        localMomentumRaf = window.requestAnimationFrame(tick);
+      } else {
+        localMomentumRaf = null;
+      }
+    };
+    localMomentumRaf = window.requestAnimationFrame(tick);
+  };
+
   const stop = (ev: TouchEvent) => {
     const wasDragging = dragging;
     if (wasDragging) {
@@ -619,14 +775,24 @@ export function initTouchScroll(opts: TouchScrollOptions): () => void {
       ev.stopPropagation();
     }
     dragging = false;
+    const finishedMode = mode;
+    mode = "undecided";
     acc = 0;
     if (wasDragging && performance.now() - lastMoveTs < 90) {
-      startMomentum();
+      if (finishedMode === "local") {
+        if (local?.atBottom()) returnToLive();
+        startLocalMomentum();
+      } else if (finishedMode === "server") {
+        startMomentum();
+      }
+    } else if (finishedMode === "local" && local?.atBottom()) {
+      returnToLive();
     }
+    local = null;
   };
 
   const onStart = (ev: TouchEvent) => {
-    cancelMomentum();
+    cancelScroll();
     if (ev.touches.length !== 1) {
       dragging = false;
       return;
@@ -640,52 +806,76 @@ export function initTouchScroll(opts: TouchScrollOptions): () => void {
     lastMoveTs = performance.now();
     velocity = 0;
     dragging = false;
+    mode = "undecided";
+    local = null;
     acc = 0;
     // Cache layout geometry once on touchstart — zero DOM reads during touchmove!
-    if (opts.mouseMode()) {
-      cachedCell = opts.cellSize();
-      cachedRect = element.getBoundingClientRect();
-    } else {
-      cachedRect = null;
-    }
+    cachedCell = opts.cellSize();
+    cachedRect = element.getBoundingClientRect();
   };
 
   const onMove = (ev: TouchEvent) => {
     if (ev.touches.length !== 1) return;
-    if (!opts.mouseMode()) return; // DOM-owned scrollback: let xterm handle it
     const t = ev.touches[0];
     const y = t.clientY;
     const dyTotal = y - startY;
     if (!dragging) {
       if (Math.abs(dyTotal) < DRAG_START_PX) return;
       dragging = true;
+      local = opts.localScroll?.() ?? null;
+      if (local) {
+        mode = "local";
+      } else if (opts.mouseMode()) {
+        mode = "server";
+      } else {
+        mode = "none"; // let xterm/browser handle it (no mouse mode, no local surface)
+        return;
+      }
       if (!cachedRect || cachedCell.height <= 0) {
         cachedCell = opts.cellSize();
         cachedRect = element.getBoundingClientRect();
       }
     }
+    if (mode === "none") return;
     ev.preventDefault();
     const now = performance.now();
-    const dy = y - lastY;
+    const fingerDy = y - lastY;
     const dt = Math.max(1, now - lastMoveTs);
-    velocity = velocity * 0.4 + (dy / dt) * 0.6;
+    velocity = velocity * 0.4 + (fingerDy / dt) * 0.6;
     lastY = y;
     lastMoveTs = now;
+    const deltaPx = -fingerDy; // scrollTop delta: finger up (+) reveals newer lines
+
+    if (mode === "local" && local) {
+      const applied = local.scrollByPx(deltaPx);
+      const leftover = deltaPx - applied;
+      if (leftover !== 0) {
+        if (leftover < 0 && local.atTop() && opts.mouseMode()) {
+          // Past the oldest locally buffered line: hand this gesture off to
+          // tmux. Snap the local viewport to the live bottom FIRST —
+          // otherwise tmux's copy-mode repaint would land mid-buffer and the
+          // two viewports would fight over the same lines.
+          local.snapToBottom();
+          local = null;
+          mode = "server";
+          acc = 0;
+          emitServerDelta(leftover, lastCol, lastRow);
+        } else if (leftover > 0 && local.atBottom()) {
+          // Reached live bottom locally: unwind any earlier hand-off.
+          returnToLive();
+        }
+        // Otherwise: clamped at a boundary with nowhere to hand off
+        // (bottom = live edge). Native lists bounce here; clamping is fine.
+      }
+      return;
+    }
+
+    // Server mode (alt-screen whole gesture, or local hand-off above).
     const { width, height } = cachedCell;
     if (width <= 0 || height <= 0 || !cachedRect) return;
-    acc += dy;
-    // Each SGR wheel report scrolls 5 lines in tmux copy-mode; use ~4.5 cells
-    // per report so visual scroll distance matches finger movement 1:1 without
-    // skipping over blocks of history.
-    const step = Math.max(44, height * 4.5);
-    const steps = Math.trunc(Math.abs(acc) / step);
-    if (steps > 0) {
-      const up = acc > 0; // finger down => earlier lines (like a trackpad)
-      acc -= (up ? 1 : -1) * steps * step;
-      lastCol = Math.max(1, Math.min(999, Math.floor((t.clientX - cachedRect.left) / width) + 1));
-      lastRow = Math.max(1, Math.min(999, Math.floor((t.clientY - cachedRect.top) / height) + 1));
-      emitLines(up, Math.min(steps, 3), lastCol, lastRow);
-    }
+    const col = Math.max(1, Math.min(999, Math.floor((t.clientX - cachedRect.left) / width) + 1));
+    const row = Math.max(1, Math.min(999, Math.floor((t.clientY - cachedRect.top) / height) + 1));
+    emitServerDelta(deltaPx, col, row);
   };
 
   element.addEventListener("touchstart", onStart, { passive: true });
@@ -693,11 +883,15 @@ export function initTouchScroll(opts: TouchScrollOptions): () => void {
   element.addEventListener("touchend", stop, { passive: false });
   element.addEventListener("touchcancel", stop, { passive: false });
 
-  return () => {
-    cancelMomentum();
-    element.removeEventListener("touchstart", onStart);
-    element.removeEventListener("touchmove", onMove);
-    element.removeEventListener("touchend", stop);
-    element.removeEventListener("touchcancel", stop);
+  return {
+    dispose: () => {
+      cancelScroll();
+      element.removeEventListener("touchstart", onStart);
+      element.removeEventListener("touchmove", onMove);
+      element.removeEventListener("touchend", stop);
+      element.removeEventListener("touchcancel", stop);
+    },
+    cancelScroll,
+    returnToLive,
   };
 }

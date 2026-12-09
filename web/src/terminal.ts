@@ -196,6 +196,7 @@ export class OtermView {
   private lastAtBottom: boolean | null = null;
   private lastLinesAbove = -1;
   private scrollRaf: number | null = null;
+  private viewportEl: HTMLElement | null = null;
   private lastCols = 0;
   private lastRows = 0;
   private readonly coarsePointer = window.matchMedia("(pointer: coarse)").matches;
@@ -904,6 +905,52 @@ export class OtermView {
 
   public clearSearch(): void {
     this.searchAddon.clearDecorations();
+  }
+
+  /** The `.xterm-viewport` scroll container (cached; xterm creates it once in open()). */
+  private getViewportElement(): HTMLElement | null {
+    if (!this.viewportEl) {
+      this.viewportEl = this.container.querySelector<HTMLElement>(".xterm-viewport");
+    }
+    return this.viewportEl;
+  }
+
+  /**
+   * True when finger scrolling can be served entirely from the local xterm
+   * buffer: the normal (non-alternate) buffer has scrollback to move through.
+   * Alt-screen TUIs have no local scrollback, so touch there must fall back
+   * to SGR wheel reports for the application/tmux.
+   */
+  public localScrollAvailable(): boolean {
+    return this.term.buffer.active === this.term.buffer.normal;
+  }
+
+  /**
+   * Scrolls the local viewport by `px` (positive = toward newer lines/live).
+   * This is exactly what xterm's own touch handler does when the terminal is
+   * not in mouse-tracking mode (`viewport.scrollTop <+= delta>`) — the same
+   * DOM scroll a desktop wheel performs — so the compositor moves through
+   * lines already in the buffer with zero network round-trips.
+   * Returns the pixels actually applied (0 at either boundary).
+   */
+  public scrollLocalByPx(px: number): number {
+    const vp = this.getViewportElement();
+    if (!vp || px === 0) return 0;
+    const max = Math.max(0, vp.scrollHeight - vp.clientHeight);
+    const before = vp.scrollTop;
+    const next = Math.min(max, Math.max(0, before + px));
+    if (next !== before) vp.scrollTop = next;
+    return next - before;
+  }
+
+  public localAtTop(): boolean {
+    const vp = this.getViewportElement();
+    return !!vp && vp.scrollTop <= 0;
+  }
+
+  public localAtBottom(): boolean {
+    const vp = this.getViewportElement();
+    return !!vp && vp.scrollTop >= vp.scrollHeight - vp.clientHeight - 1;
   }
 
   public scrollToBottom(): void {

@@ -23,8 +23,11 @@ const DB_NAME = "oterm";
 const DB_VERSION = 1;
 const STORE = "session-cache";
 const TTL_MS = 7 * 24 * 60 * 60 * 1000;
-/** Serialized screens above this are not worth the quota/parse cost. */
-export const MAX_CACHE_BYTES = 512 * 1024;
+/** Serialized screens above this are not worth the quota/parse cost. The
+ * attach snapshot now carries 8000 lines of history (measured ~360-400 KiB
+ * on real panes, more with heavy escapes), so the cap leaves headroom for
+ * the deep local buffer that makes phone scrolling network-free. */
+export const MAX_CACHE_BYTES = 1024 * 1024;
 const MAX_ENTRIES = 4;
 
 export interface SessionCacheEntry {

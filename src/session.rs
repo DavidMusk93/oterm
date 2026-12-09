@@ -548,7 +548,14 @@ impl TerminalSession {
     }
 
     pub fn capture_full_snapshot(&self) -> Option<Bytes> {
-        self.capture_fast_snapshot(1500)
+        // 8000 lines matches the client's local scrollback depth (mobile
+        // xterm scrollback is 8000), so a phone can finger-scroll the
+        // already-downloaded buffer natively — no server round-trip per
+        // swipe — and only reaches the tmux wheel hand-off past line ~8000
+        // of history. Measured on real panes: ~360-400 KiB with escapes,
+        // paid once per attach (and then served from the IndexedDB cache),
+        // versus 70-115 KiB for the old 1500-line snapshot.
+        self.capture_fast_snapshot(8000)
     }
 
     pub fn inc_clients(&self) {
