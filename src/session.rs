@@ -548,7 +548,7 @@ impl TerminalSession {
     }
 
     pub fn capture_full_snapshot(&self) -> Option<Bytes> {
-        self.capture_fast_snapshot(350)
+        self.capture_fast_snapshot(1500)
     }
 
     pub fn inc_clients(&self) {

@@ -582,24 +582,27 @@ export function initTouchScroll(opts: TouchScrollOptions): () => void {
   const startMomentum = () => {
     cancelMomentum();
     if (!opts.mouseMode() || cachedCell.height <= 0) return;
-    const step = Math.max(10, cachedCell.height);
-    let vel = Math.max(-3.5, Math.min(3.5, velocity));
-    if (Math.abs(vel) < 0.25) return;
+    // Note: each SGR WheelUp/WheelDown report scrolls 5 lines in tmux copy-mode,
+    // so step = 4.5 cells (~1:1 with visual scroll distance) and gentle decay
+    // prevent flick-scrolling from skipping hundreds of lines of history.
+    const step = Math.max(48, cachedCell.height * 4.5);
+    let vel = Math.max(-2.2, Math.min(2.2, velocity));
+    if (Math.abs(vel) < 0.35) return;
     let mAcc = 0;
     let prevTs = performance.now();
     const tick = (now: number) => {
       const dt = Math.min(32, Math.max(1, now - prevTs));
       prevTs = now;
       mAcc += vel * dt;
-      // Exponential friction (~0.92 per 16ms frame)
-      vel *= Math.pow(0.92, dt / 16);
-      const lines = Math.trunc(Math.abs(mAcc) / step);
-      if (lines > 0) {
+      // Smooth exponential friction (~0.88 per 16ms frame)
+      vel *= Math.pow(0.88, dt / 16);
+      const steps = Math.trunc(Math.abs(mAcc) / step);
+      if (steps > 0) {
         const up = mAcc > 0;
-        mAcc -= (up ? 1 : -1) * lines * step;
-        emitLines(up, Math.min(lines, 12), lastCol, lastRow);
+        mAcc -= (up ? 1 : -1) * steps * step;
+        emitLines(up, Math.min(steps, 2), lastCol, lastRow);
       }
-      if (Math.abs(vel) >= 0.06 && opts.mouseMode()) {
+      if (Math.abs(vel) >= 0.12 && opts.mouseMode()) {
         momentumRaf = window.requestAnimationFrame(tick);
       } else {
         momentumRaf = null;
@@ -671,15 +674,17 @@ export function initTouchScroll(opts: TouchScrollOptions): () => void {
     const { width, height } = cachedCell;
     if (width <= 0 || height <= 0 || !cachedRect) return;
     acc += dy;
-    // One wheel report per cell of movement (≈ one line of history), batched per frame.
-    const step = Math.max(8, height);
-    const lines = Math.trunc(Math.abs(acc) / step);
-    if (lines > 0) {
+    // Each SGR wheel report scrolls 5 lines in tmux copy-mode; use ~4.5 cells
+    // per report so visual scroll distance matches finger movement 1:1 without
+    // skipping over blocks of history.
+    const step = Math.max(44, height * 4.5);
+    const steps = Math.trunc(Math.abs(acc) / step);
+    if (steps > 0) {
       const up = acc > 0; // finger down => earlier lines (like a trackpad)
-      acc -= (up ? 1 : -1) * lines * step;
+      acc -= (up ? 1 : -1) * steps * step;
       lastCol = Math.max(1, Math.min(999, Math.floor((t.clientX - cachedRect.left) / width) + 1));
       lastRow = Math.max(1, Math.min(999, Math.floor((t.clientY - cachedRect.top) / height) + 1));
-      emitLines(up, Math.min(lines, 16), lastCol, lastRow);
+      emitLines(up, Math.min(steps, 3), lastCol, lastRow);
     }
   };
 
