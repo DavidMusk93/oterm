@@ -787,7 +787,19 @@ class OtermApp {
     });
 
     // Select & Copy overlay (bypasses tmux mouse tracking & WebGL canvas on mobile/desktop)
+    let cachedSheetSelection = "";
+    document.addEventListener("selectionchange", () => {
+      if (this.copyOverlay.classList.contains("hidden")) return;
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) return;
+      const anchor = sel.anchorNode;
+      if (anchor && this.copySheetPre.contains(anchor)) {
+        const text = sel.toString();
+        if (text) cachedSheetSelection = text;
+      }
+    });
     const openCopySheet = () => {
+      cachedSheetSelection = "";
       const text = this.view.extractPlainText(400);
       this.copySheetPre.textContent = text || "(terminal buffer is empty)";
       this.copyOverlay.classList.remove("hidden");
@@ -797,6 +809,7 @@ class OtermApp {
       });
     };
     const closeCopySheet = () => {
+      cachedSheetSelection = "";
       this.copyOverlay.classList.add("hidden");
       this.copyOverlay.setAttribute("aria-hidden", "true");
     };
@@ -809,7 +822,10 @@ class OtermApp {
       }
       openCopySheet();
     });
-    this.btnCopySelection.addEventListener("pointerdown", (e) => e.stopPropagation());
+    this.btnCopySelection.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
     this.btnCopySelection.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -821,8 +837,14 @@ class OtermApp {
     this.copyOverlay.addEventListener("click", (e) => {
       if (e.target === this.copyOverlay) closeCopySheet();
     });
+    // Preserve native text selection when tapping Copy Selected on mobile Safari/Chrome
+    this.copyBtnSelected.addEventListener("pointerdown", (e) => {
+      const live = window.getSelection()?.toString() || "";
+      if (live) cachedSheetSelection = live;
+      e.preventDefault();
+    });
     this.copyBtnSelected.addEventListener("click", async () => {
-      const sel = window.getSelection()?.toString() || "";
+      const sel = window.getSelection()?.toString() || cachedSheetSelection;
       if (!sel) {
         this.toast("Long-press or drag to select text first");
         return;

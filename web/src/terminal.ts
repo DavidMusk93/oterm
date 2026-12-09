@@ -225,6 +225,8 @@ export class OtermView {
   private dataEmittedSinceInput = false;
   private mobileKeyboardOpen = false;
   private suppressBlurSync = false;
+  private lastOsc52Text = "";
+  private lastOsc52AtMs = 0;
   private helperTextarea: HTMLTextAreaElement | null = null;
 
   constructor(container: HTMLElement, callbacks: TerminalCallbacks) {
@@ -274,7 +276,31 @@ export class OtermView {
     this.term.loadAddon(new WebLinksAddon());
     this.term.loadAddon(this.searchAddon);
     this.term.loadAddon(this.serializeAddon);
-    this.term.loadAddon(new ClipboardAddon());
+    // Custom OSC 52 clipboard provider (used by tmux `set-clipboard on` on mouse drag):
+    // uses our fallback-capable copyTextToClipboard, shows toast feedback, and caches
+    // the latest OSC 52 payload so Cmd+C / Ctrl+Shift+C can always copy it inside a
+    // fresh user gesture if the browser blocked the async WS writeText().
+    this.term.loadAddon(
+      new ClipboardAddon({
+        readText: async () => {
+          try {
+            return (await navigator.clipboard?.readText()) ?? "";
+          } catch {
+            return "";
+          }
+        },
+        writeText: async (_selection, text) => {
+          if (!text) return;
+          this.lastOsc52Text = text;
+          this.lastOsc52AtMs = Date.now();
+          const ok = await copyTextToClipboard(text);
+          this.callbacks.onCopyFeedback?.(
+            ok,
+            ok ? "Copied" : "Selected — press Cmd+C to copy"
+          );
+        },
+      })
+    );
 
     this.term.open(container);
     if (wantsWebgl()) {
@@ -436,9 +462,9 @@ export class OtermView {
         return false;
       }
 
-      // Ctrl+Shift+C -> Copy selection
+      // Ctrl+Shift+C -> Copy selection (or recent OSC 52 tmux copy)
       if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === "c") {
-        const sel = this.term.getSelection();
+        const sel = this.term.getSelection() || this.getRecentOsc52();
         if (sel) {
           void copyTextToClipboard(sel).then((ok) => {
             this.callbacks.onCopyFeedback?.(ok, "Copied selection");
@@ -448,7 +474,8 @@ export class OtermView {
         return false;
       }
 
-      // Smart Ctrl+C / Cmd+C: copy if selection exists, else send SIGINT (Ctrl+C only)
+      // Smart Ctrl+C / Cmd+C: copy if xterm selection exists, or Cmd+C copies recent
+      // tmux OSC 52 selection inside a user gesture; Ctrl+C without xterm selection sends SIGINT.
       if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "c") {
         if (this.term.hasSelection()) {
           const sel = this.term.getSelection();
@@ -460,6 +487,16 @@ export class OtermView {
           }
           ev.preventDefault();
           return false;
+        }
+        if (ev.metaKey) {
+          const osc = this.getRecentOsc52();
+          if (osc) {
+            void copyTextToClipboard(osc).then((ok) => {
+              this.callbacks.onCopyFeedback?.(ok, "Copied");
+            });
+            ev.preventDefault();
+            return false;
+          }
         }
       }
 
@@ -987,8 +1024,15 @@ export class OtermView {
     return copyTextToClipboard(block);
   }
 
+  private getRecentOsc52(): string {
+    if (this.lastOsc52Text && Date.now() - this.lastOsc52AtMs < 15000) {
+      return this.lastOsc52Text;
+    }
+    return "";
+  }
+
   public async copySelection(): Promise<boolean> {
-    const sel = this.term.getSelection();
+    const sel = this.term.getSelection() || this.getRecentOsc52();
     if (!sel) return false;
     const ok = await copyTextToClipboard(sel);
     if (ok) this.term.clearSelection();
