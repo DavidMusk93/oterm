@@ -1064,7 +1064,7 @@ html, body {
      reclaimed ~24px lets the session pill keep a readable name. */
   .brand-logo { display: none; }
   .topbar-left { flex: 1 1 auto; gap: 4px; overflow: hidden; }
-  .topbar-right { flex: 0 0 auto; gap: 4px; }
+  .topbar-right { flex: 0 1 auto; gap: 4px; }
   .tabs-bar { display: none; }
   .session-pill { display: inline-flex; }
   /* Compact icon row: every topbar action stays reachable on phones
@@ -1089,12 +1089,16 @@ html, body {
 
   /* History pill on phones: hug-content centered bar (the old
      full-width even split left each short label lost in a wide blank
-     segment). Auto widths sized by label, touch height kept. */
+     segment; stretching the container to left:8/right:8 without flex
+     buttons left a big empty frame around centered buttons — reported
+     as "大框很难看" during agy/pi scrolling). The container itself now
+     shrink-wraps the buttons. */
   .sticky-pill {
-    left: 8px;
-    right: 8px;
-    transform: none;
-    max-width: none;
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    width: max-content;
+    max-width: calc(100% - 16px);
     padding: 4px;
     gap: 4px;
     justify-content: center;
@@ -1102,7 +1106,7 @@ html, body {
   }
   .sticky-meta { display: none; }
   .sticky-btn {
-    flex: 0 0 auto;
+    flex: 0 1 auto;
     min-width: 0;
     height: var(--btn-h-lg);
     padding: 0 12px;
