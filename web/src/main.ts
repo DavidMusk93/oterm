@@ -628,13 +628,16 @@ class OtermApp {
           : this.view.isMobileKeyboardOpen() &&
             document.activeElement === this.view.getHelperTextarea();
       if (withinOpenAnim) return isFocused;
-      // 3. On phones or any device where we have observed a soft keyboard
-      //    shrinking the viewport, a full-height viewport means the keyboard is CLOSED.
-      const isPhoneViewport = Math.min(window.screen.width, window.screen.height) <= 500;
-      if (this.mobile.hasSeenSoftKeyboard() || isPhoneViewport) {
-        return false;
-      }
-      // 4. Fallback for tablets with hardware Bluetooth keyboards where viewport never shrinks.
+      // 3. Flag+focus is authoritative. The previous rule ("full-height
+      //    viewport on a phone means CLOSED") made the toggle unusable
+      //    whenever physical shrink detection lags or never fires — e.g. a
+      //    TU/agy session where the user taps ⌨ and it only ever opens,
+      //    never closes (reproduced: 3 taps, state never changed). OS-side
+      //    dismissals are already reconciled by the textarea blur handler
+      //    and onSoftKeyboardChange(false), both of which clear the flag,
+      //    so trusting the flag here cannot strand the button: worst case
+      //    a silently-dismissed keyboard takes one extra tap (close, then
+      //    the blur+refocus in openMobileKeyboard re-summons it).
       return isFocused;
     };
 
