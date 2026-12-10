@@ -752,16 +752,20 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     // Step is recomputed per tick (serverStepPx): copy-mode keeps the
     // fixed 4.5-cell calibration (5 lines/report); app-forwarded mode
     // adapts to the decaying velocity so total travel stays ~1:1.
-    let vel = Math.max(-2.2, Math.min(2.2, velocity));
+    const appWheel = !handedOff && !!opts.appWheelMode?.();
+    let vel = Math.max(appWheel ? -4 : -2.2, Math.min(appWheel ? 4 : 2.2, velocity));
     if (Math.abs(vel) < 0.35) return;
+    // App-wheel flicks may glide further (the app absorbs the reports at
+    // its own rate); copy-mode keeps the tighter cap+decay so a flick
+    // cannot skip hundreds of history lines in a few frames.
+    const friction = appWheel ? 0.93 : 0.88;
     let mAcc = 0;
     let prevTs = performance.now();
     const tick = (now: number) => {
       const dt = Math.min(32, Math.max(1, now - prevTs));
       prevTs = now;
       mAcc += -vel * dt; // finger velocity -> scrollTop delta (down-finger = history)
-      // Smooth exponential friction (~0.88 per 16ms frame)
-      vel *= Math.pow(0.88, dt / 16);
+      vel *= Math.pow(friction, dt / 16);
       const step = serverStepPx(vel);
       const steps = Math.trunc(Math.abs(mAcc) / step);
       if (steps > 0) {
