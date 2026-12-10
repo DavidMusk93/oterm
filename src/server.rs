@@ -875,6 +875,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                             fg_command: ctx.fg_command,
                                             alt_screen: ctx.alt_screen,
                                             echo_enabled: ctx.echo_enabled,
+                                            mouse_active: ctx.mouse_active,
                                         }));
                                     }
                                 });
@@ -1184,6 +1185,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                     fg_command: ctx.fg_command,
                                     alt_screen: ctx.alt_screen,
                                     echo_enabled: ctx.echo_enabled,
+                                    mouse_active: ctx.mouse_active,
                                 }));
                             }
                         });

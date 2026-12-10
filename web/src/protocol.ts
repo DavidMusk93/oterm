@@ -55,6 +55,8 @@ export interface ContextInfo {
   fg_command: string;
   alt_screen: boolean;
   echo_enabled?: boolean;
+  /** Pane app requested mouse reporting: wheel forwards to the app. */
+  mouse_active?: boolean;
 }
 
 export interface WarpBlock {

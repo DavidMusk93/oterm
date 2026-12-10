@@ -36,6 +36,9 @@ pub struct SessionContext {
     pub git_branch: Option<String>,
     pub alt_screen: bool,
     pub echo_enabled: bool,
+    /// Pane application has requested mouse reporting (tmux `#{mouse}`):
+    /// wheel input is forwarded to the app instead of tmux copy-mode.
+    pub mouse_active: bool,
 }
 
 impl SessionContext {
@@ -619,6 +622,7 @@ impl TerminalSession {
                 git_branch,
                 alt_screen: false,
                 echo_enabled: true,
+                mouse_active: false,
             };
         }
         let git_branch = read_git_branch(&self.fallback_cwd);
@@ -628,6 +632,7 @@ impl TerminalSession {
             git_branch,
             alt_screen: false,
             echo_enabled: true,
+            mouse_active: false,
         }
     }
 
@@ -1219,7 +1224,7 @@ fn inspect_tmux_context(socket: &str, tmux_name: &str) -> Option<SessionContext>
             "-p",
             "-t",
             tmux_name,
-            "#{pane_current_command}\t#{pane_current_path}\t#{alternate_on}\t#{pane_tty}",
+            "#{pane_current_command}\t#{pane_current_path}\t#{alternate_on}\t#{pane_tty}\t#{mouse}",
         ])
         .output()
         .ok()?;
@@ -1234,6 +1239,7 @@ fn inspect_tmux_context(socket: &str, tmux_name: &str) -> Option<SessionContext>
     let fg_command = parts[0].trim().to_string();
     let cwd = PathBuf::from(parts[1].trim());
     let mut alt_screen = parts[2].trim() == "1";
+    let mouse_active = parts.get(4).map(|p| p.trim() == "1").unwrap_or(false);
     let pane_tty = parts[3].trim();
     let base_cmd = fg_command
         .rsplit('/')
@@ -1256,6 +1262,7 @@ fn inspect_tmux_context(socket: &str, tmux_name: &str) -> Option<SessionContext>
         git_branch,
         alt_screen,
         echo_enabled,
+        mouse_active,
     })
 }
 

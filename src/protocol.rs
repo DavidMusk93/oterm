@@ -83,6 +83,10 @@ pub struct ContextPayload {
     pub fg_command: String,
     pub alt_screen: bool,
     pub echo_enabled: bool,
+    /// Pane app requested mouse reporting: wheel input forwards to the app
+    /// (tmux does not consume it as copy-mode scrolling).
+    #[serde(default)]
+    pub mouse_active: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

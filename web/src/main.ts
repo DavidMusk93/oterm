@@ -114,6 +114,7 @@ class OtermApp {
   private osc133Active = false;
   private ctxAltScreen = false;
   private ctxEchoEnabled = true;
+  private ctxMouseActive = false;
   private ws: WebSocket | null = null;
   private sessions: SessionInfo[] = [];
   private activeSessionId: string | null = localStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
@@ -494,15 +495,20 @@ class OtermApp {
           snapToBottom: () => view.scrollToBottom(),
         };
       },
-      // Wheel reports forwarded to the app itself (alt-screen, or pi whose
-      // regular mode also consumes the wheel) scroll ~1 line/report with a
-      // rate accelerator — server-mode step calibration must adapt to
-      // finger velocity there instead of assuming tmux copy-mode's fixed
-      // 5 lines/report. See serverStepPx in mobile.ts.
+      // Wheel reports forwarded to the app itself scroll ~1 line/report
+      // with a rate accelerator (pi) — server-mode step calibration must
+      // adapt to finger velocity there instead of assuming tmux
+      // copy-mode's fixed 5 lines/report. Forwarding requires the pane
+      // app to have requested mouse reporting (tmux `#{mouse}`) AND to
+      // own the screen: alt-screen apps (pi fullscreen) always qualify,
+      // as does pi's regular inline mode. Agy inline reports `mouse=1`
+      // yet tmux still copy-modes its wheel (measured: 16 reports → 75
+      // copy-mode lines), so mouse alone is not sufficient — an
+      // alt-buffer or pi is also required. See serverStepPx in mobile.ts.
       appWheelMode: () =>
-        this.ctxAltScreen ||
-        this.view.term.buffer.active === this.view.term.buffer.alternate ||
-        this.lastCtx.proc === "pi",
+        this.ctxMouseActive &&
+        (this.view.term.buffer.active === this.view.term.buffer.alternate ||
+          this.lastCtx.proc === "pi"),
       onServerScrollEngaged: (engaged) => {
         this.serverScrollEngaged = engaged;
         const linesAbove = this.view?.scrollBackLines() ?? 0;
@@ -2132,6 +2138,7 @@ class OtermApp {
             !frame.info.alt_screen && echoEnabled && isInteractiveShell(frame.info.fg_command);
           this.ctxAltScreen = frame.info.alt_screen;
           this.ctxEchoEnabled = echoEnabled;
+          this.ctxMouseActive = frame.info.mouse_active === true;
           this.warpInput?.setContext(frame.info.cwd, frame.info.git_branch);
           this.localEcho?.updateContext(frame.info.alt_screen, echoEnabled, frame.info.fg_command);
           this.autocomplete?.updateContext(shellSafe);
