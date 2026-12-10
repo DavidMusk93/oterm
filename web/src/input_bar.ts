@@ -380,6 +380,11 @@ export class WarpInputBar {
     this.textarea.style.height = `${Math.min(maxH, Math.max(34, this.textarea.scrollHeight))}px`;
   }
 
+  /** Submits the current draft (mobile-bar Enter while in Block Mode). */
+  public submitCurrent(): void {
+    this.submit();
+  }
+
   private submit(): void {
     this.closeCompletions();
     const raw = this.textarea.value;

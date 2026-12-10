@@ -807,6 +807,22 @@ html, body {
   color: #0f111a;
   border-color: var(--accent);
 }
+/* Enter is pinned to the right edge (sticky) and excluded from frecency
+   reordering (see mobile.ts) — it is the one key a phone user needs
+   without scrolling the bar sideways, above all inside TUIs like agy
+   whose soft-keyboard return key submits multi-line drafts instead. */
+.mobile-bar button.mobile-key-enter {
+  position: sticky;
+  right: 0;
+  z-index: 3;
+  min-width: 48px;
+  font-size: 16px;
+  font-weight: 700;
+  color: #0f111a;
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: -6px 0 12px rgba(15, 17, 26, 0.9);
+}
 
 /* OTP Lock Overlay */
 .auth-overlay {

@@ -294,6 +294,10 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
     buttons.sort((a, b) => {
       const idA = a.dataset.keyId || "";
       const idB = b.dataset.keyId || "";
+      // Enter stays pinned last (CSS sticky-right) regardless of frecency:
+      // reordering it under the thumb is exactly the agy annoyance this fixes.
+      if (idA === "enter") return 1;
+      if (idB === "enter") return -1;
       const stA = metrics.keys[idA];
       const stB = metrics.keys[idB];
       const scoreA = stA ? decayScore(stA.score, stA.lastUsedMs, now) : 0;

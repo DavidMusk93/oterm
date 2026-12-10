@@ -7,7 +7,7 @@
   <title>oterm</title>
   <link rel="icon" type="image/svg+xml" href="./logo.svg?v=4" />
   <link rel="stylesheet" href="./xterm.css" />
-  <link rel="stylesheet" href="./styles.css?v=17" />
+  <link rel="stylesheet" href="./styles.css?v=18" />
 </head>
 <body>
   <div id="app">
@@ -150,6 +150,17 @@
       <button data-key-id="end" data-seq="\x1b[F">End</button>
       <button data-key-id="pgup" data-seq="\x1b[5~">PgUp</button>
       <button data-key-id="pgdn" data-seq="\x1b[6~">PgDn</button>
+      <button data-key-id="shift_tab" data-seq="\x1b[Z" title="Shift+Tab (backtab)">⇧Tab</button>
+      <button data-key-id="ctrl_a" data-seq="\x01" title="Ctrl+A — line start">^A</button>
+      <button data-key-id="ctrl_e" data-seq="\x05" title="Ctrl+E — line end">^E</button>
+      <button data-key-id="ctrl_u" data-seq="\x15" title="Ctrl+U — kill line">^U</button>
+      <button data-key-id="ctrl_k" data-seq="\x0b" title="Ctrl+K — kill to end">^K</button>
+      <button data-key-id="ctrl_w" data-seq="\x17" title="Ctrl+W — delete word back">^W</button>
+      <button data-key-id="ctrl_l" data-seq="\x0c" title="Ctrl+L — clear">^L</button>
+      <button data-key-id="ctrl_r" data-seq="\x12" title="Ctrl+R — reverse search">^R</button>
+      <button data-key-id="ctrl_d" data-seq="\x04" title="Ctrl+D — EOF / delete char">^D</button>
+      <button data-key-id="ctrl_z" data-seq="\x1a" title="Ctrl+Z — suspend">^Z</button>
+      <button id="btn-mobile-enter" class="mobile-key-enter" data-key-id="enter" data-seq="\x0d" title="Enter (confirm / run)">↵</button>
     </div>
 
     <!-- Mobile session switcher (bottom sheet) -->
@@ -271,6 +282,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=26"></script>
+  <script type="module" src="./app.js?v=27"></script>
 </body>
 </html>

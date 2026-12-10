@@ -247,6 +247,12 @@ class OtermApp {
         if (this.effectiveRenderMode === "blocks") {
           if (data === "\t" && this.warpInput?.tryAcceptSelected()) return;
           if (data === "\x1b" && this.warpInput?.tryDismissCompletions()) return;
+          // Accessory-bar Enter submits the warp draft; sending a raw \r to
+          // the PTY would run whatever is at the shell prompt instead.
+          if (data === "\r") {
+            this.warpInput?.submitCurrent();
+            return;
+          }
         } else {
           if (data === "\t" && this.autocomplete?.tryAcceptSelected()) return;
           if (data === "\x1b[C" && this.autocomplete?.tryAcceptGhost()) return;
