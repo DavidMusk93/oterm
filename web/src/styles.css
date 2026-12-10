@@ -1026,9 +1026,11 @@ html, body {
   .session-pill { display: inline-flex; }
   /* Make room for the always-visible font zoom buttons: the autocomplete
      toggle is the least essential topbar action on a phone (autocomplete
-     itself still works; the toggle is a desktop-width luxury). */
-  #btn-ac-toggle { display: none; }
-  .icon-btn { min-width: 30px; padding: 0 6px; }
+     itself still works; the toggle is a desktop-width luxury). Search
+     joins it at this width (Ctrl+Shift+F on desktop); without both, the
+     session pill was squeezed to 46px and its name became invisible. */
+  #btn-ac-toggle, #btn-search { display: none; }
+  .icon-btn { min-width: 28px; padding: 0 4px; font-size: 11.5px; }
   .lock-btn { padding: 0 9px; }
   .lock-btn span:not(.lock-icon) { display: none; }
   .kb-glyph { font-variant-emoji: text; }
