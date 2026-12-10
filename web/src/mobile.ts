@@ -588,8 +588,9 @@ export interface TouchScrollOptions {
   mouseMode: () => boolean;
   /** Cell geometry of the grid inside `element`. */
   cellSize: () => { width: number; height: number };
-  /** Sends one wheel report: `up` = earlier lines. */
-  onWheel: (up: boolean, col: number, row: number, count?: number) => void;
+  /** Sends one wheel report: `up` = earlier lines. `altBit` adds the SGR
+   *  Alt modifier bit (button+8) used by pi's 5x fast-wheel path. */
+  onWheel: (up: boolean, col: number, row: number, count?: number, altBit?: boolean) => void;
   /**
    * Local-buffer scrolling surface, or null when local scrolling is not
    * available right now (alt-screen buffer, blocks render mode, …).
@@ -605,6 +606,15 @@ export interface TouchScrollOptions {
    * copy-mode regardless of this flag.
    */
   appWheelMode?: () => boolean;
+  /**
+   * True for pi, whose wheel handling honours the SGR Alt bit (button+8):
+   * an alt-bit report scrolls 5x an isolated plain report's lines
+   * (measured: 4 alt-bit reports = 20 lines vs 10 plain = 10). At swipe
+   * speeds that lets us move the same distance with ~5x fewer reports —
+   * each pi scroll step repaints the whole viewport (~2.4KB, 50-70ms
+   * parse+paint), so report count, not distance, is what janks.
+   */
+  piWheelMode?: () => boolean;
   /**
    * Fires on transitions of server-side (tmux copy-mode) engagement: true
    * after a past-the-buffer hand-off sends wheel-ups, false once they are
@@ -646,6 +656,12 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
   /// Net wheel-up reports sent to tmux by hand-off/server mode. Returning to
   /// the live bottom must send exactly this many wheel-downs back.
   let serverNet = 0;
+  /// pi alt-bit / plain report tallies (signed, up positive) so that
+  /// returnToLive can unwind pi scrolling in kind (alt-bit downs for
+  /// alt-bit ups). serverNet remains their sum for engagement purposes.
+  let netAlt = 0;
+  let netPlain = 0;
+  let lastPiEmitTs = 0;
   /// True once this gesture handed off from local scrolling to tmux
   /// copy-mode (past the top of the local buffer): those reports are always
   /// copy-mode calibrated, never app-wheel calibrated.
@@ -682,15 +698,32 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     serverNet = 0;
     notifyEngagement();
     cancelMomentum();
-    if (opts.mouseMode()) {
-      opts.onWheel(false, lastCol, lastRow, net);
+    if (!opts.mouseMode()) return;
+    if (opts.piWheelMode?.() && (netAlt !== 0 || netPlain !== 0)) {
+      // Unwind pi scrolling in kind: alt-bit downs repay alt-bit ups
+      // (5 lines each) and plain downs repay plain ups (1+ lines each).
+      const alt = netAlt;
+      const plain = netPlain;
+      netAlt = 0;
+      netPlain = 0;
+      if (alt > 0) opts.onWheel(false, lastCol, lastRow, alt, true);
+      else if (alt < 0) opts.onWheel(true, lastCol, lastRow, -alt, true);
+      if (plain > 0) opts.onWheel(false, lastCol, lastRow, plain);
+      else if (plain < 0) opts.onWheel(true, lastCol, lastRow, -plain);
+      return;
     }
+    netAlt = 0;
+    netPlain = 0;
+    opts.onWheel(false, lastCol, lastRow, net);
   };
 
-  const emitLines = (up: boolean, count: number, col: number, row: number) => {
+  const emitLines = (up: boolean, count: number, col: number, row: number, altBit = false) => {
     if (count <= 0) return;
-    opts.onWheel(up, col, row, count);
-    serverNet += up ? count : -count;
+    opts.onWheel(up, col, row, count, altBit);
+    const signed = (up ? count : -count);
+    serverNet += signed;
+    if (altBit) netAlt += signed;
+    else netPlain += signed;
     notifyEngagement();
   };
 
@@ -730,19 +763,29 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     const { height } = cachedCell;
     if (height <= 0) return;
     acc += deltaPx;
-    const step = serverStepPx(velocity);
+    // pi fast path: at swipe speeds use alt-bit reports (5 lines each,
+    // paced ≥100ms so pi's accelerator stays at 1×5 lines/report).
+    // Measured motivation: 19 plain reports repainted ~48KB with frame
+    // p95 of 67ms; the same distance as alt-bit needs ~4 reports.
+    const piAlt =
+      !handedOff && !!opts.piWheelMode?.() && Math.abs(velocity) * 1000 >= 250;
+    const step = piAlt ? Math.max(16, height * 5) : serverStepPx(velocity);
     const steps = Math.trunc(Math.abs(acc) / step);
     if (steps > 0) {
+      const now = performance.now();
+      if (piAlt && now - lastPiEmitTs < 100) return; // paced; acc carries
       const up = acc < 0; // wanting older lines
       // Cap per event for burst control, but only subtract what was
       // actually emitted — the old code subtracted all `steps`, silently
       // discarding finger distance on fast swipes (permanent under-scroll
-      // that no later event could repay).
-      const emit = Math.min(steps, 3);
+      // that no later event could repay). Alt-bit emits at most 1/event:
+      // pacing already spreads them, bursts would just stack repaints.
+      const emit = piAlt ? 1 : Math.min(steps, 3);
       acc -= (up ? -1 : 1) * emit * step;
       lastCol = col;
       lastRow = row;
-      emitLines(up, emit, col, row);
+      if (piAlt) lastPiEmitTs = now;
+      emitLines(up, emit, col, row, piAlt);
     }
   };
 
@@ -759,22 +802,40 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     // its own rate); copy-mode keeps the tighter cap+decay so a flick
     // cannot skip hundreds of history lines in a few frames.
     const friction = appWheel ? 0.93 : 0.88;
+    const piMode = !handedOff && !!opts.piWheelMode?.();
     let mAcc = 0;
     let prevTs = performance.now();
+    let ticks = 0;
     const tick = (now: number) => {
       const dt = Math.min(32, Math.max(1, now - prevTs));
       prevTs = now;
       mAcc += -vel * dt; // finger velocity -> scrollTop delta (down-finger = history)
       vel *= Math.pow(friction, dt / 16);
-      const step = serverStepPx(vel);
+      // pi: alt-bit paced emits while fast, plain adaptive emits once slow;
+      // keep ticking after vel decays until mAcc drains (paced emits during
+      // the drag left a backlog that momentum must repay, else flicks
+      // stop a screenful short).
+      const piAlt = piMode && Math.abs(vel) * 1000 >= 250;
+      const step = piAlt
+        ? Math.max(16, cachedCell.height * 5)
+        : serverStepPx(vel);
       const steps = Math.trunc(Math.abs(mAcc) / step);
       if (steps > 0) {
         const up = mAcc < 0;
-        const emit = Math.min(steps, 2);
-        mAcc -= (up ? -1 : 1) * emit * step;
-        emitLines(up, emit, lastCol, lastRow);
+        const paced = piAlt && now - lastPiEmitTs < 100;
+        if (!paced) {
+          const emit = piAlt ? 1 : Math.min(steps, 2);
+          mAcc -= (up ? -1 : 1) * emit * step;
+          if (piAlt) lastPiEmitTs = now;
+          emitLines(up, emit, lastCol, lastRow, piAlt);
+        }
       }
-      if (Math.abs(vel) >= 0.12 && opts.mouseMode()) {
+      ticks++;
+      if (
+        opts.mouseMode() &&
+        ticks < 600 &&
+        (Math.abs(vel) >= 0.12 || (piMode && Math.abs(mAcc) >= step))
+      ) {
         momentumRaf = window.requestAnimationFrame(tick);
       } else {
         momentumRaf = null;
@@ -853,7 +914,10 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
       returnToLive();
     }
     local = null;
-    handedOff = false;
+    // NOTE: handedOff is deliberately NOT reset here — server momentum
+    // ticks keep reading it after touchend (copy-mode calibration for a
+    // handed-off gesture). onStart resets it for the next gesture, after
+    // cancelScroll() has stopped any running momentum.
   };
 
   const onStart = (ev: TouchEvent) => {
@@ -875,6 +939,7 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     local = null;
     acc = 0;
     handedOff = false;
+    lastPiEmitTs = 0;
     // Cache layout geometry once on touchstart — zero DOM reads during touchmove!
     cachedCell = opts.cellSize();
     cachedRect = element.getBoundingClientRect();

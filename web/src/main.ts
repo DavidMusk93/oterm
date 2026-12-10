@@ -509,15 +509,20 @@ class OtermApp {
         this.ctxMouseActive &&
         (this.view.term.buffer.active === this.view.term.buffer.alternate ||
           this.lastCtx.proc === "pi"),
+      // pi honours the SGR Alt bit on wheel reports (5x lines): at swipe
+      // speeds mobile.ts sends paced alt-bit reports so pi repaints a
+      // handful of times instead of on every 1-line step.
+      piWheelMode: () => this.ctxMouseActive && this.lastCtx.proc === "pi",
       onServerScrollEngaged: (engaged) => {
         this.serverScrollEngaged = engaged;
         const linesAbove = this.view?.scrollBackLines() ?? 0;
         this.syncStickyPill(linesAbove <= 1, linesAbove);
       },
-      onWheel: (up, col, row, count = 1) => {
-        // SGR mouse wheel reports (button 64 = up, 65 = down); batch multiple
-        // lines from a single touchmove frame into one WebSocket frame.
-        const rep = `\x1b[<${up ? 64 : 65};${col};${row}M`;
+      onWheel: (up, col, row, count = 1, altBit = false) => {
+        // SGR mouse wheel reports (button 64 = up, 65 = down, +8 = Alt bit
+        // for pi's 5x fast-wheel path); batch multiple lines from a single
+        // touchmove frame into one WebSocket frame.
+        const rep = `\x1b[<${(up ? 64 : 65) + (altBit ? 8 : 0)};${col};${row}M`;
         this.sendInput(count > 1 ? rep.repeat(count) : rep);
       },
     });
