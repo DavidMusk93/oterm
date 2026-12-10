@@ -695,10 +695,15 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     const steps = Math.trunc(Math.abs(acc) / step);
     if (steps > 0) {
       const up = acc < 0; // wanting older lines
-      acc -= (up ? -1 : 1) * steps * step;
+      // Cap per event for burst control, but only subtract what was
+      // actually emitted — the old code subtracted all `steps`, silently
+      // discarding finger distance on fast swipes (permanent under-scroll
+      // that no later event could repay).
+      const emit = Math.min(steps, 3);
+      acc -= (up ? -1 : 1) * emit * step;
       lastCol = col;
       lastRow = row;
-      emitLines(up, Math.min(steps, 3), col, row);
+      emitLines(up, emit, col, row);
     }
   };
 
@@ -722,8 +727,9 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
       const steps = Math.trunc(Math.abs(mAcc) / step);
       if (steps > 0) {
         const up = mAcc < 0;
-        mAcc -= (up ? -1 : 1) * steps * step;
-        emitLines(up, Math.min(steps, 2), lastCol, lastRow);
+        const emit = Math.min(steps, 2);
+        mAcc -= (up ? -1 : 1) * emit * step;
+        emitLines(up, emit, lastCol, lastRow);
       }
       if (Math.abs(vel) >= 0.12 && opts.mouseMode()) {
         momentumRaf = window.requestAnimationFrame(tick);
@@ -751,7 +757,11 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
       prevTs = now;
       const delta = vel * dt;
       const applied = surf.scrollByPx(delta);
-      vel *= Math.pow(0.95, dt / 16);
+      // Longer time constant (~530ms vs the old ~310ms): the previous
+      // friction killed flicks after a few hundred px, so a deliberate
+      // hard swipe still stopped dead mid-history like a web page with
+      // no momentum scrolling. Native lists glide ~1.5-2x further.
+      vel *= Math.pow(0.97, dt / 16);
       if (Math.abs(applied - delta) > 0.5) {
         // Boundary hit with momentum to spare.
         localMomentumRaf = null;

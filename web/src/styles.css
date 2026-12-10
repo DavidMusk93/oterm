@@ -490,6 +490,14 @@ html, body {
   height: 100%;
   overflow: hidden;
 }
+/* The custom touch layer (mobile.ts) owns terminal gestures 1:1. With the
+   default `touch-action: auto` the browser also claims vertical pans as
+   native scrolling of .xterm-viewport, so real fingers got two drivers
+   fighting over scrollTop (double-speed/jitter that desktop CDP-injected
+   touches never reproduce) plus scroll-chaining to the outer page. */
+#terminal-mount, #terminal-mount .xterm, #terminal-mount .xterm-viewport, #terminal-mount .xterm-screen {
+  touch-action: none;
+}
 #terminal-mount .xterm .xterm-viewport {
   scrollbar-width: none;
   -webkit-overflow-scrolling: touch;
