@@ -7,7 +7,7 @@
   <title>oterm</title>
   <link rel="icon" type="image/svg+xml" href="./logo.svg?v=4" />
   <link rel="stylesheet" href="./xterm.css" />
-  <link rel="stylesheet" href="./styles.css?v=20" />
+  <link rel="stylesheet" href="./styles.css?v=21" />
 </head>
 <body>
   <div id="app">
@@ -42,9 +42,15 @@
           <option value="light">Solarized Light</option>
         </select>
         <button id="btn-render-mode" class="mode-pill" data-topbar-id="tb_mode" title="Line Mode (click for Block Mode · Alt+B)">Line</button>
-        <button id="btn-select-copy" class="icon-btn" data-topbar-id="tb_copy" title="Select &amp; Copy terminal text">⧉</button>
-        <button id="btn-search" class="icon-btn" data-topbar-id="tb_search" title="Search scrollback (Ctrl+Shift+F)">⌕</button>
-        <button id="btn-ac-toggle" class="icon-btn active" data-topbar-id="tb_ac" title="Toggle smart autocomplete (→ ghost / Tab accept)">✦</button>
+        <button id="btn-select-copy" class="icon-btn" data-topbar-id="tb_copy" title="Select &amp; Copy terminal text" aria-label="Select and copy">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg>
+        </button>
+        <button id="btn-search" class="icon-btn" data-topbar-id="tb_search" title="Search scrollback (Ctrl+Shift+F)" aria-label="Search scrollback">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.35-4.35" /></svg>
+        </button>
+        <button id="btn-ac-toggle" class="icon-btn active" data-topbar-id="tb_ac" title="Toggle smart autocomplete (→ ghost / Tab accept)" aria-label="Toggle autocomplete">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M12 2.5l2.1 6.5 6.4 3-6.4 3L12 21.5 9.9 15 3.5 12l6.4-3z" /></svg>
+        </button>
         <button id="btn-mobile-bar" class="icon-btn" data-topbar-id="tb_kbd" title="Show / Hide keyboard" aria-label="Show or hide keyboard">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
             <rect x="2.5" y="6" width="19" height="12" rx="2.4" />
@@ -52,7 +58,7 @@
           </svg>
         </button>
         <button id="btn-lock" class="lock-btn" data-topbar-id="tb_lock" title="Lock terminal now (sessions keep running in background; auto-locks when idle)">
-          <span class="lock-icon">🔒</span>
+          <span class="lock-icon"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg></span>
           <span>Lock</span>
         </button>
       </div>
@@ -282,6 +288,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=29"></script>
+  <script type="module" src="./app.js?v=30"></script>
 </body>
 </html>
