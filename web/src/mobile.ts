@@ -596,6 +596,16 @@ export interface TouchScrollOptions {
    */
   localScroll?: () => LocalScrollSurface | null;
   /**
+   * True when wheel reports will be *forwarded to the application* (its own
+   * mouse handling) rather than consumed by tmux copy-mode. The two
+   * consumers scroll very differently per report — tmux copy-mode: fixed
+   * 5 lines; pi (alt-screen accelerator): 1 line for an isolated report,
+   * scaling with report rate up to 6 — so server-mode step calibration
+   * differs (see serverStepPx). Local→server hand-offs always land in
+   * copy-mode regardless of this flag.
+   */
+  appWheelMode?: () => boolean;
+  /**
    * Fires on transitions of server-side (tmux copy-mode) engagement: true
    * after a past-the-buffer hand-off sends wheel-ups, false once they are
    * unwound. Lets the UI keep its "↓ Latest" affordance visible in exactly
@@ -636,6 +646,10 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
   /// Net wheel-up reports sent to tmux by hand-off/server mode. Returning to
   /// the live bottom must send exactly this many wheel-downs back.
   let serverNet = 0;
+  /// True once this gesture handed off from local scrolling to tmux
+  /// copy-mode (past the top of the local buffer): those reports are always
+  /// copy-mode calibrated, never app-wheel calibrated.
+  let handedOff = false;
   let serverEngaged = false;
   const notifyEngagement = () => {
     const engaged = serverNet > 0;
@@ -687,11 +701,36 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
    * of history. Used only past the top of the local buffer (or wholesale in
    * alt-screen, where there is no local buffer to scroll).
    */
+  /**
+   * Pixels of finger travel per wheel report.
+   *
+   * Copy-mode (tmux): every report scrolls exactly 5 lines, so ~4.5 cells
+   * per report tracks the finger 1:1.
+   *
+   * App-forwarded (pi): pi's WheelScrollAccelerator turns report *rate*
+   * into lines — 1 line at ≥100ms gaps, ~100/gapMs lines when faster
+   * (cap 6). With reports-per-second r = v/step and step = s·cellH, lines
+   * per report ≈ r/10, so content speed = r·(r/10)·cellH settles at the
+   * finger speed v when s = sqrt(v / (10·cellH)) cells. Measured before
+   * this calibration: a 400px swipe produced 4 reports / 4 lines of pi
+   * travel (21% of finger distance — the "dragging through mud" feel).
+   * For fixed-lines-per-report apps the same formula lands within
+   * ~50–140% of finger distance instead of a flat 4.5x under-scroll.
+   */
+  const serverStepPx = (velPxPerMs: number): number => {
+    const h = cachedCell.height;
+    if (handedOff || !opts.appWheelMode?.()) return Math.max(44, h * 4.5);
+    const v = Math.abs(velPxPerMs) * 1000; // px/s
+    if (v < 40 || h <= 0) return Math.max(16, h);
+    const cells = Math.min(6, Math.max(1, Math.sqrt(v / (10 * h))));
+    return Math.max(16, cells * h);
+  };
+
   const emitServerDelta = (deltaPx: number, col: number, row: number) => {
     const { height } = cachedCell;
     if (height <= 0) return;
     acc += deltaPx;
-    const step = Math.max(44, height * 4.5);
+    const step = serverStepPx(velocity);
     const steps = Math.trunc(Math.abs(acc) / step);
     if (steps > 0) {
       const up = acc < 0; // wanting older lines
@@ -710,10 +749,9 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
   const startMomentum = () => {
     cancelMomentum();
     if (!opts.mouseMode() || cachedCell.height <= 0) return;
-    // Note: each SGR WheelUp/WheelDown report scrolls 5 lines in tmux copy-mode,
-    // so step = 4.5 cells (~1:1 with visual scroll distance) and gentle decay
-    // prevent flick-scrolling from skipping hundreds of lines of history.
-    const step = Math.max(48, cachedCell.height * 4.5);
+    // Step is recomputed per tick (serverStepPx): copy-mode keeps the
+    // fixed 4.5-cell calibration (5 lines/report); app-forwarded mode
+    // adapts to the decaying velocity so total travel stays ~1:1.
     let vel = Math.max(-2.2, Math.min(2.2, velocity));
     if (Math.abs(vel) < 0.35) return;
     let mAcc = 0;
@@ -724,6 +762,7 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
       mAcc += -vel * dt; // finger velocity -> scrollTop delta (down-finger = history)
       // Smooth exponential friction (~0.88 per 16ms frame)
       vel *= Math.pow(0.88, dt / 16);
+      const step = serverStepPx(vel);
       const steps = Math.trunc(Math.abs(mAcc) / step);
       if (steps > 0) {
         const up = mAcc < 0;
@@ -771,6 +810,7 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
           surf.snapToBottom();
           if (local === surf) local = null;
           mode = "server";
+          handedOff = true;
           velocity = Math.max(-2.2, Math.min(2.2, -vel));
           startMomentum();
         } else if (delta > 0 && surf.atBottom()) {
@@ -809,6 +849,7 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
       returnToLive();
     }
     local = null;
+    handedOff = false;
   };
 
   const onStart = (ev: TouchEvent) => {
@@ -829,6 +870,7 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     mode = "undecided";
     local = null;
     acc = 0;
+    handedOff = false;
     // Cache layout geometry once on touchstart — zero DOM reads during touchmove!
     cachedCell = opts.cellSize();
     cachedRect = element.getBoundingClientRect();
@@ -878,6 +920,7 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
           local.snapToBottom();
           local = null;
           mode = "server";
+          handedOff = true;
           acc = 0;
           emitServerDelta(leftover, lastCol, lastRow);
         } else if (leftover > 0 && local.atBottom()) {

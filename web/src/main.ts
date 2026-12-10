@@ -494,6 +494,15 @@ class OtermApp {
           snapToBottom: () => view.scrollToBottom(),
         };
       },
+      // Wheel reports forwarded to the app itself (alt-screen, or pi whose
+      // regular mode also consumes the wheel) scroll ~1 line/report with a
+      // rate accelerator — server-mode step calibration must adapt to
+      // finger velocity there instead of assuming tmux copy-mode's fixed
+      // 5 lines/report. See serverStepPx in mobile.ts.
+      appWheelMode: () =>
+        this.ctxAltScreen ||
+        this.view.term.buffer.active === this.view.term.buffer.alternate ||
+        this.lastCtx.proc === "pi",
       onServerScrollEngaged: (engaged) => {
         this.serverScrollEngaged = engaged;
         const linesAbove = this.view?.scrollBackLines() ?? 0;
