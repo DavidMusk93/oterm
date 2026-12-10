@@ -471,6 +471,21 @@ class OtermApp {
       localScroll: () => {
         if (this.effectiveRenderMode !== "raw") return null;
         if (!this.view.localScrollAvailable()) return null;
+        // Local-buffer scrolling is only correct at an interactive shell
+        // prompt. In a non-shell TUI (agy/pi/vim/…) the lines above the
+        // live screen in the normal buffer are whatever the shell printed
+        // BEFORE the app started — reproduced with agy: a swipe scrolled
+        // through ancient shell output instead of the app's own content
+        // (agy renders inline, so buffer-mode alone was not enough to
+        // detect it). TUIs get server wheel reports (tmux copy-mode for
+        // inline apps, forwarded mouse events for alt-screen ones),
+        // which scroll the pane/app's actual content.
+        const proc = this.lastCtx.proc;
+        const isTui =
+          this.ctxAltScreen ||
+          !this.ctxEchoEnabled ||
+          (proc !== "" && !isInteractiveShell(proc));
+        if (isTui) return null;
         const view = this.view;
         return {
           scrollByPx: (px) => view.scrollLocalByPx(px),
