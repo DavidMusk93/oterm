@@ -521,6 +521,12 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
       if (!topKbdBtn) return;
       topKbdBtn.classList.toggle("active", open);
       topKbdBtn.setAttribute("aria-pressed", open ? "true" : "false");
+      // Single choke point for every keyboard transition (open/close taps,
+      // OS dismiss via blur/visualViewport, session switches, warp focus).
+      // CSS uses body.kbd-open on phones to reclaim the shortcut-bar rows
+      // for the terminal buffer while the user is only reading (agy/TUI):
+      // the bar only earns its height while typing.
+      document.body.classList.toggle("kbd-open", open);
     },
     isSoftKeyboardVisible: () => softKeyboardVisible,
     hasSeenSoftKeyboard: () => everSawSoftKeyboard,

@@ -1040,8 +1040,11 @@ html, body {
     text-overflow: ellipsis;
   }
 
-  /* Context bar: keep cwd/process readable, turn Copy into a glyph button */
-  #context-bar { padding: 0 6px; gap: 4px; font-size: 10.5px; }
+  /* Context bar: keep cwd/process readable, turn Copy into a glyph button.
+     On phones it is hidden entirely (below): 26px of rows are worth more
+     to the terminal buffer than the cwd/proc readout, which the block
+     meta line and `pwd` already cover. */
+  #context-bar { display: none !important; }
   .ctx-chip { font-size: 10.5px; padding: 1px 5px; max-width: 42vw; }
   .ctx-proc { max-width: 26vw; }
   .ctx-action { padding: 0 5px; }
@@ -1050,6 +1053,15 @@ html, body {
 
   .mobile-bar { gap: 5px; padding: 5px 6px; padding-bottom: max(5px, env(safe-area-inset-bottom)); }
   .mobile-bar button { height: 32px; min-width: 38px; padding: 0 9px; }
+}
+
+/* Phones, keyboard closed: the accessory bar is pure cost while reading
+   TUI output (agy etc) — reclaim its ~43px (+ the context bar above) for
+   the buffer. It returns the moment the soft keyboard opens
+   (body.kbd-open, toggled at the mobile.ts setKeyboardActive choke point).
+   The topbar stays: session pill + ⌨ must always be reachable. */
+@media (max-width: 640px) and (pointer: coarse) {
+  body:not(.kbd-open) .mobile-bar { display: none !important; }
 }
 
 @media (max-width: 380px) {
