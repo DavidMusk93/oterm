@@ -558,15 +558,26 @@ class OtermApp {
       this.view.focus();
     });
 
-    // Font buttons
-    document.getElementById("btn-font-dec")!.addEventListener("click", () => {
-      this.view.adjustFontSize(-1);
-      this.view.focus();
-    });
-    document.getElementById("btn-font-inc")!.addEventListener("click", () => {
-      this.view.adjustFontSize(1);
-      this.view.focus();
-    });
+    // Font buttons. On touch devices the tap must not steal focus from the
+    // xterm helper textarea (a plain button mousedown would blur it, which
+    // closes the soft keyboard mid-typing) — preventDefault on pointerdown,
+    // same technique as the mobile accessory bar. Font size is the one
+    // control phone users reach for while merely reading (agy output), so
+    // these stay visible in the topbar at every width.
+    for (const [id, delta] of [["btn-font-dec", -1], ["btn-font-inc", 1]] as const) {
+      const btn = document.getElementById(id)!;
+      btn.addEventListener("pointerdown", (e) => {
+        if (window.matchMedia("(pointer: coarse)").matches) e.preventDefault();
+      });
+      btn.addEventListener("click", () => {
+        const size = this.view.adjustFontSize(delta);
+        if (window.matchMedia("(pointer: coarse)").matches) {
+          this.toast(`Font: ${size}px`);
+        } else {
+          this.view.focus();
+        }
+      });
+    }
 
     // Autocomplete toggle
     this.btnAcToggle.classList.toggle("active", this.autocomplete.isEnabled());

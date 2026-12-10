@@ -1008,6 +1008,10 @@ html, body {
   .topbar-right { flex: 0 0 auto; gap: 4px; }
   .tabs-bar { display: none; }
   .session-pill { display: inline-flex; }
+  /* Make room for the always-visible font zoom buttons: the autocomplete
+     toggle is the least essential topbar action on a phone (autocomplete
+     itself still works; the toggle is a desktop-width luxury). */
+  #btn-ac-toggle { display: none; }
   .icon-btn { min-width: 30px; padding: 0 6px; }
   .lock-btn { padding: 0 9px; }
   .lock-btn span:not(.lock-icon) { display: none; }
