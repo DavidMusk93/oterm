@@ -11,6 +11,15 @@
   --amber: #e0af68;
   --red: #f7768e;
   --app-height: 100dvh;
+  /* Unified button geometry: one height/radius/padding system for every
+     button in the app. Non-pill buttons are 6px radius; pill-shaped
+     actions (session/mode/lock/latest) keep 999px. Icon-only buttons are
+     square (no min-width padding creating blank flanks). */
+  --btn-h: 28px;
+  --btn-h-sm: 24px;
+  --btn-h-lg: 32px;
+  --btn-r: 6px;
+  --btn-px: 10px;
 }
 
 * {
@@ -151,7 +160,7 @@ html, body {
   display: none;
   align-items: center;
   gap: 6px;
-  height: 28px;
+  height: var(--btn-h);
   min-width: 0;
   max-width: min(52vw, 220px);
   padding: 0 8px;
@@ -247,10 +256,13 @@ html, body {
   max-width: 38vw;
 }
 .sheet-new, .sheet-close {
-  height: 34px;
-  min-width: 34px;
-  padding: 0 12px;
-  border-radius: 8px;
+  height: var(--btn-h-lg);
+  min-width: var(--btn-h-lg);
+  padding: 0 10px;
+  border-radius: var(--btn-r);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
@@ -258,7 +270,7 @@ html, body {
   cursor: pointer;
 }
 .sheet-new { margin-left: auto; color: var(--accent); border-color: rgba(122, 162, 247, 0.45); }
-.sheet-close { padding: 0 10px; color: var(--muted); }
+.sheet-close { color: var(--muted); padding: 0; }
 .sheet-new:active, .sheet-close:active { background: var(--surface-hover); }
 .sheet-list {
   list-style: none;
@@ -308,10 +320,10 @@ html, body {
 }
 .sheet-item.active .sheet-item-meta { color: var(--accent); }
 .sheet-item-btn {
-  height: 34px;
-  min-width: 34px;
+  height: var(--btn-h-lg);
+  min-width: var(--btn-h-lg);
   padding: 0 8px;
-  border-radius: 8px;
+  border-radius: var(--btn-r);
   border: 1px solid var(--border);
   background: transparent;
   color: var(--muted);
@@ -335,9 +347,9 @@ html, body {
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 6px;
+  height: var(--btn-h);
+  padding: 0 var(--btn-px);
+  border-radius: var(--btn-r);
   background: transparent;
   color: var(--muted);
   font-size: 12px;
@@ -368,15 +380,22 @@ html, body {
   cursor: pointer;
   font-size: 14px;
   line-height: 1;
-  padding: 0 2px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  flex-shrink: 0;
 }
 .tab-close:hover { color: var(--red); }
 
 .icon-btn {
-  height: 28px;
-  min-width: 28px;
-  padding: 0 7px;
-  border-radius: 6px;
+  height: var(--btn-h);
+  min-width: var(--btn-h);
+  padding: 0;
+  border-radius: var(--btn-r);
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
@@ -396,19 +415,19 @@ html, body {
 }
 
 .theme-select {
-  height: 28px;
+  height: var(--btn-h);
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--btn-r);
   padding: 0 6px;
   font-size: 12px;
   cursor: pointer;
 }
 
 .lock-btn {
-  height: 28px;
-  padding: 0 10px;
+  height: var(--btn-h);
+  padding: 0 var(--btn-px);
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface);
@@ -454,15 +473,18 @@ html, body {
 }
 .search-bar input:focus { border-color: var(--accent); }
 .mini-btn {
-  height: 26px;
-  min-width: 26px;
+  height: var(--btn-h-sm);
+  min-width: var(--btn-h-sm);
   padding: 0 6px;
-  border-radius: 5px;
+  border-radius: var(--btn-r);
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
   cursor: pointer;
   font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .mini-btn:hover { background: var(--surface-hover); color: var(--text); }
 .mini-btn.active { background: var(--accent); color: #0f111a; font-weight: 600; }
@@ -541,8 +563,8 @@ html, body {
   white-space: nowrap;
 }
 .sticky-btn {
-  height: 22px;
-  padding: 0 8px;
+  height: var(--btn-h-sm);
+  padding: 0 var(--btn-px);
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface);
@@ -552,6 +574,9 @@ html, body {
   white-space: nowrap;
   cursor: pointer;
   transition: background 0.12s;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .sticky-btn:hover { background: var(--surface-hover); }
 .sticky-btn.sticky-primary {
@@ -614,9 +639,9 @@ html, body {
   background: rgba(158, 206, 106, 0.10);
 }
 .ctx-action {
-  height: 20px;
-  padding: 0 7px;
-  border-radius: 4px;
+  height: var(--btn-h-sm);
+  padding: 0 8px;
+  border-radius: var(--btn-r);
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
@@ -624,6 +649,9 @@ html, body {
   cursor: pointer;
   white-space: nowrap;
   transition: background 0.1s, color 0.1s;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .ctx-action:hover {
   background: var(--surface);
@@ -774,10 +802,11 @@ html, body {
 }
 .mobile-bar::-webkit-scrollbar { display: none; }
 .mobile-bar button {
-  height: 34px;
-  min-width: 40px;
-  padding: 0 10px;
-  border-radius: 6px;
+  height: var(--btn-h-lg);
+  /* Width follows the label (no min-width): 1-char keys like ^A or /
+     previously carried ~24px of blank flank on each side. */
+  padding: 0 9px;
+  border-radius: var(--btn-r);
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
@@ -786,6 +815,9 @@ html, body {
   flex-shrink: 0;
   scroll-snap-align: start;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .mobile-bar button.active {
   background: var(--accent);
@@ -803,7 +835,7 @@ html, body {
   position: sticky;
   left: 0;
   z-index: 3;
-  min-width: 44px;
+  min-width: 40px;
   font-size: 16px;
   color: var(--accent);
   border-color: rgba(122, 162, 247, 0.48);
@@ -823,7 +855,7 @@ html, body {
   position: sticky;
   right: 0;
   z-index: 3;
-  min-width: 48px;
+  min-width: 44px;
   font-size: 16px;
   font-weight: 700;
   color: #0f111a;
@@ -1039,11 +1071,11 @@ html, body {
      (search/autocomplete included — hiding them caused "missing header
      buttons" reports in agy/pi sessions). The session pill absorbs the
      squeeze (name ellipsizes) instead of buttons clipping off-screen. */
-  .icon-btn { min-width: 26px; height: 28px; padding: 0 3px; font-size: 11px; }
+  .icon-btn { min-width: 26px; height: 26px; padding: 0; font-size: 11px; }
   .icon-btn svg { display: block; }
-  .lock-btn { height: 28px; padding: 0 7px; }
+  .lock-btn { height: 26px; padding: 0 7px; }
   .lock-icon { display: inline-flex; align-items: center; }
-  .mode-pill { height: 28px; padding: 0 8px; font-size: 11px; }
+  .mode-pill { height: 26px; padding: 0 8px; font-size: 11px; }
   /* Pill: name only on phones — count/caret are sheet-level detail and
      cost the name its last readable pixels at 360–390px. */
   .session-pill-count, .session-pill-caret { display: none; }
@@ -1055,7 +1087,9 @@ html, body {
 
   #terminal-wrap { padding: 2px 2px; }
 
-  /* History pill becomes a full-width, evenly split action bar (no overflow) */
+  /* History pill on phones: hug-content centered bar (the old
+     full-width even split left each short label lost in a wide blank
+     segment). Auto widths sized by label, touch height kept. */
   .sticky-pill {
     left: 8px;
     right: 8px;
@@ -1063,15 +1097,15 @@ html, body {
     max-width: none;
     padding: 4px;
     gap: 4px;
-    justify-content: stretch;
+    justify-content: center;
     background: rgba(18, 22, 34, 0.97);
   }
   .sticky-meta { display: none; }
   .sticky-btn {
-    flex: 1 1 0;
+    flex: 0 0 auto;
     min-width: 0;
-    height: 30px;
-    padding: 0 4px;
+    height: var(--btn-h-lg);
+    padding: 0 12px;
     font-size: 11.5px;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1089,7 +1123,7 @@ html, body {
   .copy-label-sm { display: inline; }
 
   .mobile-bar { gap: 5px; padding: 5px 6px; padding-bottom: max(5px, env(safe-area-inset-bottom)); }
-  .mobile-bar button { height: 32px; min-width: 38px; padding: 0 9px; }
+  .mobile-bar button { height: var(--btn-h-lg); padding: 0 8px; }
 }
 
 /* Phones, keyboard closed: the accessory bar is pure cost while reading
@@ -1191,10 +1225,10 @@ html, body {
 }
 
 .rename-actions .mini-btn {
-  height: 32px;
-  padding: 0 14px;
+  height: var(--btn-h-lg);
+  padding: 0 12px;
   font-size: 12.5px;
-  border-radius: 8px;
+  border-radius: var(--btn-r);
 }
 
 .mini-btn.primary {
@@ -1260,7 +1294,7 @@ html, body {
 }
 
 .mode-pill {
-  height: 28px;
+  height: var(--btn-h);
   padding: 0 9px;
   border-radius: 999px;
   border: 1px solid var(--border);
@@ -1486,10 +1520,10 @@ html, body {
 }
 
 .warp-act-btn {
-  height: 22px;
-  min-width: 24px;
+  height: var(--btn-h-sm);
+  min-width: var(--btn-h-sm);
   padding: 0 6px;
-  border-radius: 5px;
+  border-radius: var(--btn-r);
   border: 1px solid var(--block-border);
   background: transparent;
   color: var(--block-muted);
@@ -1497,6 +1531,9 @@ html, body {
   font-weight: 500;
   cursor: pointer;
   transition: background 0.1s, color 0.1s, border-color 0.1s;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .warp-act-btn:hover, .warp-act-btn:active {
   background: var(--block-elevated);
@@ -1536,8 +1573,8 @@ html, body {
   margin-left: auto;
 }
 .rs-tab-btn {
-  height: 21px;
-  padding: 0 8px;
+  height: var(--btn-h-sm);
+  padding: 0 var(--btn-px);
   border-radius: 999px;
   border: 1px solid var(--block-border);
   background: transparent;
@@ -1546,6 +1583,9 @@ html, body {
   font-weight: 600;
   cursor: pointer;
   transition: background 0.1s, color 0.1s, border-color 0.1s;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .rs-tab-btn:hover {
   color: var(--term-fg);
@@ -1604,8 +1644,8 @@ html, body {
   right: 12px;
   bottom: 98px;
   z-index: 25;
-  min-height: 34px;
-  padding: 0 13px;
+  height: var(--btn-h-lg);
+  padding: 0 12px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--block-accent) 60%, transparent);
   background: var(--block-elevated);
@@ -1653,15 +1693,18 @@ html, body {
   color: var(--block-muted);
 }
 .rs-mini-btn {
-  height: 24px;
+  height: var(--btn-h-sm);
   padding: 0 8px;
-  border-radius: 5px;
+  border-radius: var(--btn-r);
   border: 1px solid var(--block-border);
   background: transparent;
   color: var(--block-muted);
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .rs-mini-btn:hover {
   color: var(--term-fg);
@@ -2253,8 +2296,8 @@ html, body {
   min-width: 0;
 }
 .warp-reshape-toggle {
-  height: 20px;
-  padding: 0 7px;
+  height: var(--btn-h-sm);
+  padding: 0 8px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: transparent;
@@ -2263,6 +2306,9 @@ html, body {
   font-weight: 600;
   cursor: pointer;
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .warp-reshape-toggle.active {
   border-color: color-mix(in srgb, var(--block-accent) 55%, transparent);
@@ -2322,16 +2368,19 @@ html, body {
 }
 
 .warp-send-btn, .warp-stop-btn {
-  height: 32px;
-  min-width: 34px;
-  padding: 0 10px;
-  border-radius: 7px;
+  height: var(--btn-h-lg);
+  min-width: var(--btn-h-lg);
+  padding: 0 8px;
+  border-radius: var(--btn-r);
   border: 1px solid transparent;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 13px;
   font-weight: 700;
   cursor: pointer;
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .warp-send-btn {
   background: var(--block-accent);
@@ -2374,7 +2423,7 @@ html, body {
   top: 10px;
   right: 12px;
   z-index: 26;
-  min-height: 32px;
+  height: var(--btn-h-lg);
   padding: 0 12px;
   border-radius: 999px;
   border: 1px solid rgba(122, 162, 247, 0.65);
