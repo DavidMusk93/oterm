@@ -119,6 +119,7 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
   let baselineH = 0;
   let softKeyboardVisible = false;
   let everSawSoftKeyboard = false;
+  let kbdGraceTimer: number | null = null;
   let syncRaf: number | null = null;
   let focusOutRecalTimer: number | null = null;
   const vk = (navigator as Navigator & {
@@ -174,9 +175,11 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
     if (!softKeyboardVisible && kbHeight >= openThreshold) {
       softKeyboardVisible = true;
       everSawSoftKeyboard = true;
+      document.body.classList.add("kbd-phys");
       onSoftKeyboardChange?.(true);
     } else if (softKeyboardVisible && kbHeight <= closeThreshold) {
       softKeyboardVisible = false;
+      document.body.classList.remove("kbd-phys");
       onSoftKeyboardChange?.(false);
     }
   };
@@ -290,14 +293,14 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
   const applyDynamicOrder = () => {
     const now = Date.now();
     // 1. Bottom shortcut bar: highest frecency on the LEFT
-    const buttons = Array.from(bar.querySelectorAll<HTMLButtonElement>("button[data-key-id]"));
+    const barScroll = bar.querySelector<HTMLDivElement>(".mobile-bar-scroll") ?? bar;
+    const buttons = Array.from(barScroll.querySelectorAll<HTMLButtonElement>("button[data-key-id]"));
     buttons.sort((a, b) => {
       const idA = a.dataset.keyId || "";
       const idB = b.dataset.keyId || "";
-      // Enter stays pinned last (CSS sticky-right) regardless of frecency:
-      // reordering it under the thumb is exactly the agy annoyance this fixes.
-      if (idA === "enter") return 1;
-      if (idB === "enter") return -1;
+      // Enter is not in this list: it lives outside the scroll row as a
+      // fixed sibling pinned to the bar's right edge (index.html), so no
+      // frecency sort or sticky positioning can strand it at the left.
       const stA = metrics.keys[idA];
       const stB = metrics.keys[idB];
       const scoreA = stA ? decayScore(stA.score, stA.lastUsedMs, now) : 0;
@@ -305,7 +308,7 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
       if (Math.abs(scoreB - scoreA) > 0.001) return scoreB - scoreA;
       return (defaultOrder.get(idA) ?? 999) - (defaultOrder.get(idB) ?? 999);
     });
-    const current = Array.from(bar.children);
+    const current = Array.from(barScroll.children);
     let changed = current.length !== buttons.length;
     if (!changed) {
       for (let i = 0; i < buttons.length; i++) {
@@ -318,7 +321,7 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
     if (changed) {
       const frag = document.createDocumentFragment();
       for (const b of buttons) frag.appendChild(b);
-      bar.appendChild(frag);
+      barScroll.appendChild(frag);
     }
 
     // 2. Top-right action bar: highest frecency on the RIGHT (ascending left->right)
@@ -531,6 +534,25 @@ export function initMobileSupport(cbs: MobileSupportCallbacks): MobileController
       // for the terminal buffer while the user is only reading (agy/TUI):
       // the bar only earns its height while typing.
       document.body.classList.toggle("kbd-open", open);
+      // The accessory bar's actual visibility gate is physical (see CSS:
+      // body.kbd-phys), so a stuck intent flag can no longer leave the
+      // bar resident after the OS keyboard is gone. Grace covers the
+      // ~100-300ms between an explicit open tap and the OS keyboard
+      // animation registering as physically visible.
+      if (open) {
+        document.body.classList.add("kbd-grace");
+        if (kbdGraceTimer !== null) window.clearTimeout(kbdGraceTimer);
+        kbdGraceTimer = window.setTimeout(() => {
+          kbdGraceTimer = null;
+          document.body.classList.remove("kbd-grace");
+        }, 1500);
+      } else {
+        document.body.classList.remove("kbd-grace");
+        if (kbdGraceTimer !== null) {
+          window.clearTimeout(kbdGraceTimer);
+          kbdGraceTimer = null;
+        }
+      }
     },
     isSoftKeyboardVisible: () => softKeyboardVisible,
     hasSeenSoftKeyboard: () => everSawSoftKeyboard,
@@ -651,6 +673,11 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
   let lastY = 0;
   let lastMoveTs = 0;
   let velocity = 0; // finger velocity, px per ms (+ = finger moving down)
+  // Recent touchmove samples (event-generation timestamps) for windowed
+  // velocity: handler-time dt collapses to ~1ms when repaint work batches
+  // event delivery, inflating velocity 10-90x (measured: 60px slide ->
+  // 1112px travel, 100px flick -> 8971px). ev.timeStamp is immune.
+  let velSamples: Array<{ ts: number; y: number }> = [];
   let dragging = false;
   let mode: ScrollMode = "undecided";
   let local: LocalScrollSurface | null = null;
@@ -866,8 +893,8 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     if (!opts.mouseMode() || cachedCell.height <= 0) return;
     const kind = wheelKind();
     let vel = Math.max(
-      kind === "copy" ? -2.2 : -4,
-      Math.min(kind === "copy" ? 2.2 : 4, velocity)
+      kind === "copy" ? -2 : -2.5,
+      Math.min(kind === "copy" ? 2 : 2.5, velocity)
     );
     // Nothing to do: no release velocity and no paced-emitter backlog.
     // (The old 0.35px/ms floor silently dropped medium flicks entirely;
@@ -875,8 +902,10 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     // slow releases simply add a few px.)
     if (Math.abs(vel) < 0.1 && !hasDeficit()) return;
     // Copy-mode flicks keep the tighter cap+decay so they cannot skip
-    // hundreds of history lines; app/pi flicks glide further.
-    const friction = kind === "copy" ? 0.88 : 0.93;
+    // hundreds of history lines; app/pi flicks glide a little further.
+    // Time constants ~110ms (copy) / ~160ms (app/pi): enough to carry a
+    // deliberate flick, not enough to jump pages after a slight slide.
+    const friction = kind === "copy" ? 0.86 : 0.9;
     let prevTs = performance.now();
     let ticks = 0;
     const tick = (now: number) => {
@@ -909,10 +938,11 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     // momentum frames below must keep scrolling the surface they started on.
     const surf = local;
     if (!surf) return;
-    // No velocity cap and no 5-line quantization: this is the native-app
-    // flick. scrollTop moves on rAF exactly like a compositor scroll, with
-    // exponential friction, until it settles or hits a buffer boundary.
-    let vel = -velocity; // scrollTop velocity px/ms (+ toward live)
+    // Capped velocity and a ~270ms time constant: uncapped velocity here
+    // turned batched-event delivery into multi-screen glides (measured
+    // 90x finger distance). Deliberate hard flicks still glide ~1.5-2x
+    // the release-frame travel, slight slides now stop after a few px.
+    let vel = Math.max(-2.5, Math.min(2.5, -velocity)); // scrollTop velocity px/ms (+ toward live)
     if (Math.abs(vel) < 0.25) return;
     let prevTs = performance.now();
     const tick = (now: number) => {
@@ -920,11 +950,10 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
       prevTs = now;
       const delta = vel * dt;
       const applied = surf.scrollByPx(delta);
-      // Longer time constant (~530ms vs the old ~310ms): the previous
-      // friction killed flicks after a few hundred px, so a deliberate
-      // hard swipe still stopped dead mid-history like a web page with
-      // no momentum scrolling. Native lists glide ~1.5-2x further.
-      vel *= Math.pow(0.97, dt / 16);
+      // ~270ms time constant (0.94^16ms): long enough that a deliberate
+      // flick glides, short enough that a slight slide does not jump a
+      // page past the finger's release point.
+      vel *= Math.pow(0.94, dt / 16);
       if (Math.abs(applied - delta) > 0.5) {
         // Boundary hit with momentum to spare.
         localMomentumRaf = null;
@@ -997,6 +1026,7 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     startY = lastY = ev.touches[0].clientY;
     lastMoveTs = performance.now();
     velocity = 0;
+    velSamples = [];
     dragging = false;
     mode = "undecided";
     local = null;
@@ -1038,8 +1068,16 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     ev.preventDefault();
     const now = performance.now();
     const fingerDy = y - lastY;
-    const dt = Math.max(1, now - lastMoveTs);
-    velocity = velocity * 0.4 + (fingerDy / dt) * 0.6;
+    // Windowed velocity from event-generation timestamps (see velSamples):
+    // average finger speed over the last ~120ms of *generated* events.
+    // Delivery batching (main thread busy repainting pi/tmux) cannot
+    // inflate it the way handler-time dt did.
+    const ets = ev.timeStamp;
+    velSamples.push({ ts: ets, y });
+    while (velSamples.length > 2 && ets - velSamples[0].ts > 120) velSamples.shift();
+    const oldest = velSamples[0];
+    const span = ets - oldest.ts;
+    if (span >= 30) velocity = (y - oldest.y) / span;
     lastY = y;
     lastMoveTs = now;
     const deltaPx = -fingerDy; // scrollTop delta: finger up (+) reveals newer lines

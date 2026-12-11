@@ -12,9 +12,10 @@
   --red: #f7768e;
   --app-height: 100dvh;
   /* Unified button geometry: one height/radius/padding system for every
-     button in the app. Non-pill buttons are 6px radius; pill-shaped
-     actions (session/mode/lock/latest) keep 999px. Icon-only buttons are
-     square (no min-width padding creating blank flanks). */
+     button in the app. Topbar controls (icon, lock, mode) are ALL square
+     6px — no round/square mix in the top-right cluster. Pill-shaped
+     floating actions (session pill, latest FAB) keep 999px. Icon-only
+     buttons are square (no min-width padding creating blank flanks). */
   --btn-h: 28px;
   --btn-h-sm: 24px;
   --btn-h-lg: 32px;
@@ -428,7 +429,7 @@ html, body {
 .lock-btn {
   height: var(--btn-h);
   padding: 0 var(--btn-px);
-  border-radius: 999px;
+  border-radius: var(--btn-r);
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--muted);
@@ -793,14 +794,25 @@ html, body {
   padding: 6px 8px;
   background: var(--bg);
   border-top: 1px solid var(--border);
+  flex-shrink: 0;
+  padding-bottom: max(6px, env(safe-area-inset-bottom));
+}
+/* Scrollable key row; Enter lives OUTSIDE it as a fixed right sibling so
+   it is always visible at the bar's right edge — no sticky positioning
+   (which misbehaves across engines in scroll containers) and no
+   frecency reordering can strand it. */
+.mobile-bar-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   overflow-x: auto;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
-  flex-shrink: 0;
+  flex: 1;
+  min-width: 0;
   scroll-snap-type: x proximity;
-  padding-bottom: max(6px, env(safe-area-inset-bottom));
 }
-.mobile-bar::-webkit-scrollbar { display: none; }
+.mobile-bar-scroll::-webkit-scrollbar { display: none; }
 .mobile-bar button {
   height: var(--btn-h-lg);
   /* Width follows the label (no min-width): 1-char keys like ^A or /
@@ -847,21 +859,18 @@ html, body {
   color: #0f111a;
   border-color: var(--accent);
 }
-/* Enter is pinned to the right edge (sticky) and excluded from frecency
-   reordering (see mobile.ts) — it is the one key a phone user needs
-   without scrolling the bar sideways, above all inside TUIs like agy
-   whose soft-keyboard return key submits multi-line drafts instead. */
+/* Enter: fixed right sibling of the scroll row (see .mobile-bar-scroll).
+   Always visible at the bar's right edge, excluded from frecency
+   reordering by DOM structure — the one key a phone user needs without
+   scrolling the bar sideways, above all inside TUIs like agy whose
+   soft-keyboard return key submits multi-line drafts instead. */
 .mobile-bar button.mobile-key-enter {
-  position: sticky;
-  right: 0;
-  z-index: 3;
   min-width: 44px;
   font-size: 16px;
   font-weight: 700;
   color: #0f111a;
   background: var(--accent);
   border-color: var(--accent);
-  box-shadow: -6px 0 12px rgba(15, 17, 26, 0.9);
 }
 
 /* OTP Lock Overlay */
@@ -1127,16 +1136,20 @@ html, body {
   .copy-label-sm { display: inline; }
 
   .mobile-bar { gap: 5px; padding: 5px 6px; padding-bottom: max(5px, env(safe-area-inset-bottom)); }
+  .mobile-bar-scroll { gap: 5px; }
   .mobile-bar button { height: var(--btn-h-lg); padding: 0 8px; }
 }
 
 /* Phones, keyboard closed: the accessory bar is pure cost while reading
    TUI output (agy etc) — reclaim its ~43px (+ the context bar above) for
-   the buffer. It returns the moment the soft keyboard opens
-   (body.kbd-open, toggled at the mobile.ts setKeyboardActive choke point).
-   The topbar stays: session pill + ⌨ must always be reachable. */
+   the buffer. Visibility is gated on the keyboard being PHYSICALLY open
+   (body.kbd-phys from visualViewport/VirtualKeyboard detection in
+   mobile.ts) plus a short grace window after an explicit open tap
+   (body.kbd-grace) — intent flags alone left the bar resident forever
+   after an OS-level dismiss that fired no blur. The topbar stays:
+   session pill + ⌨ must always be reachable. */
 @media (max-width: 640px) and (pointer: coarse) {
-  body:not(.kbd-open) .mobile-bar { display: none !important; }
+  body:not(.kbd-phys):not(.kbd-grace) .mobile-bar { display: none !important; }
 }
 
 @media (max-width: 380px) {
@@ -1300,7 +1313,7 @@ html, body {
 .mode-pill {
   height: var(--btn-h);
   padding: 0 9px;
-  border-radius: 999px;
+  border-radius: var(--btn-r);
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--muted);
@@ -2398,6 +2411,7 @@ html, body {
 
 @media (max-width: 640px) {
   .mode-pill {
+    height: 26px;
     padding: 0 7px;
     font-size: 10.5px;
   }
