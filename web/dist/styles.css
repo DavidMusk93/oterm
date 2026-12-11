@@ -1069,6 +1069,15 @@ html, body {
   }
   .brand { padding: 0 2px; gap: 4px; }
   .brand-name, #rtt-badge, #size-badge, #backend-chip { display: none; }
+  /* ...unless another device owns the session grid: then the size badge
+     becomes the explicit "claim this grid for my screen" affordance and
+     must be visible/tappable on phones too (accent border = actionable). */
+  #size-badge.claimable {
+    display: inline-flex !important;
+    align-items: center;
+    border: 1px solid var(--accent);
+    color: var(--accent);
+  }
   /* Logo is decoration; the status dot alone carries the state and the
      reclaimed ~24px lets the session pill keep a readable name. */
   .brand-logo { display: none; }
