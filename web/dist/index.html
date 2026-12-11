@@ -7,7 +7,7 @@
   <title>oterm</title>
   <link rel="icon" type="image/svg+xml" href="./logo.svg?v=4" />
   <link rel="stylesheet" href="./xterm.css" />
-  <link rel="stylesheet" href="./styles.css?v=23" />
+  <link rel="stylesheet" href="./styles.css?v=24" />
 </head>
 <body>
   <div id="app">
@@ -136,6 +136,7 @@
     </footer>
 
     <div id="mobile-bar" class="mobile-bar">
+     <div class="mobile-bar-scroll" id="mobile-bar-scroll">
       <button id="btn-mobile-ctrlc" class="mobile-key-danger" data-key-id="ctrl_c" data-seq="\x03" title="Interrupt (Ctrl+C)">^C</button>
       <button data-key-id="tab" data-key="Tab">Tab</button>
       <button data-key-id="esc" data-key="Escape">Esc</button>
@@ -166,6 +167,7 @@
       <button data-key-id="ctrl_r" data-seq="\x12" title="Ctrl+R — reverse search">^R</button>
       <button data-key-id="ctrl_d" data-seq="\x04" title="Ctrl+D — EOF / delete char">^D</button>
       <button data-key-id="ctrl_z" data-seq="\x1a" title="Ctrl+Z — suspend">^Z</button>
+     </div>
       <button id="btn-mobile-enter" class="mobile-key-enter" data-key-id="enter" data-seq="\x0d" title="Enter (confirm / run)">↵</button>
     </div>
 
@@ -288,6 +290,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=32"></script>
+  <script type="module" src="./app.js?v=33"></script>
 </body>
 </html>
