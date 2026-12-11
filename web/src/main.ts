@@ -211,6 +211,7 @@ class OtermApp {
   private btnWarpReshapeToggle = document.getElementById("btn-warp-reshape-toggle")!;
   private btnSelectCopy = document.getElementById("btn-select-copy")!;
   private btnCopySelection = document.getElementById("btn-copy-selection")!;
+  private copyFabTimer: number | null = null;
   private copyOverlay = document.getElementById("copy-overlay")!;
   private copySheetPre = document.getElementById("copy-sheet-pre")!;
   private copyBtnSelected = document.getElementById("copy-btn-selected")!;
@@ -358,6 +359,18 @@ class OtermApp {
       },
       onCopyFeedback: (ok, label) => {
         this.toast(ok ? (label || "Copied") : "Copy failed");
+        if (!ok && this.effectiveRenderMode !== "blocks") {
+          // The async clipboard write was blocked (no transient activation,
+          // typical on mobile after a tmux OSC 52 drag-copy). Surface the
+          // Copy FAB so one tap re-copies the cached OSC 52 payload inside
+          // a real gesture; auto-hide when the 15s OSC 52 cache expires.
+          this.btnCopySelection.classList.remove("hidden");
+          if (this.copyFabTimer !== null) window.clearTimeout(this.copyFabTimer);
+          this.copyFabTimer = window.setTimeout(() => {
+            this.copyFabTimer = null;
+            if (!this.view.term.hasSelection()) this.btnCopySelection.classList.add("hidden");
+          }, 16000);
+        }
       },
       onSelectionChange: (hasSelection) => {
         this.btnCopySelection.classList.toggle("hidden", !hasSelection || this.effectiveRenderMode === "blocks");

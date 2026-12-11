@@ -5,7 +5,6 @@ import { SerializeAddon } from "@xterm/addon-serialize";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SearchAddon } from "@xterm/addon-search";
-import { ClipboardAddon } from "@xterm/addon-clipboard";
 import { copyTextToClipboard } from "./clipboard";
 
 export const THEMES: Record<string, ITheme> = {
@@ -181,6 +180,21 @@ export interface TerminalCallbacks {
   onMobileKeyboardChange?: (open: boolean) => void;
 }
 
+function decodeBase64Utf8(b64: string): string {
+  const bin = atob(b64.replace(/\s+/g, ""));
+  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
+function encodeBase64Utf8(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
 export class OtermView {
   public readonly term: Terminal;
   private readonly fitAddon = new FitAddon();
@@ -277,31 +291,7 @@ export class OtermView {
     this.term.loadAddon(new WebLinksAddon());
     this.term.loadAddon(this.searchAddon);
     this.term.loadAddon(this.serializeAddon);
-    // Custom OSC 52 clipboard provider (used by tmux `set-clipboard on` on mouse drag):
-    // uses our fallback-capable copyTextToClipboard, shows toast feedback, and caches
-    // the latest OSC 52 payload so Cmd+C / Ctrl+Shift+C can always copy it inside a
-    // fresh user gesture if the browser blocked the async WS writeText().
-    this.term.loadAddon(
-      new ClipboardAddon({
-        readText: async () => {
-          try {
-            return (await navigator.clipboard?.readText()) ?? "";
-          } catch {
-            return "";
-          }
-        },
-        writeText: async (_selection, text) => {
-          if (!text) return;
-          this.lastOsc52Text = text;
-          this.lastOsc52AtMs = Date.now();
-          const ok = await copyTextToClipboard(text);
-          this.callbacks.onCopyFeedback?.(
-            ok,
-            ok ? "Copied" : "Selected — press Cmd+C to copy"
-          );
-        },
-      })
-    );
+    this.installOsc52Handler();
 
     this.term.open(container);
     if (wantsWebgl()) {
@@ -1069,6 +1059,54 @@ export class OtermView {
     const block = lines.join("\n").trim();
     if (!block) return false;
     return copyTextToClipboard(block);
+  }
+
+  /**
+   * OSC 52 clipboard handling, registered directly on the parser (used by
+   * tmux `set-clipboard on` on mouse drag): writes via copyTextToClipboard
+   * (async clipboard API + execCommand fallback), shows toast feedback, and
+   * caches the latest payload so Cmd+C / tap "Copy" can re-copy it inside a
+   * fresh user gesture if the browser blocked the async WS-triggered write.
+   *
+   * Deliberately NOT @xterm/addon-clipboard: in 0.1.0 the .d.ts advertises
+   * `constructor(provider?)` while the runtime is
+   * `constructor(base64, provider)`, so a provider passed per the typings is
+   * used as the Base64 codec — every payload decoded to "" and the default
+   * provider silently erased the clipboard (regression from f73af83).
+   */
+  private installOsc52Handler(): void {
+    this.term.parser.registerOscHandler(52, (data) => {
+      const sep = data.indexOf(";");
+      if (sep < 0) return true;
+      const selection = data.slice(0, sep);
+      const payload = data.slice(sep + 1);
+      if (payload === "?") {
+        // Pane app asking for the clipboard contents: answer asynchronously.
+        void (async () => {
+          let text = "";
+          try {
+            text = (await navigator.clipboard?.readText()) ?? "";
+          } catch {
+            text = "";
+          }
+          this.term.input(`\x1b]52;${selection};${encodeBase64Utf8(text)}\x07`, false);
+        })();
+        return true;
+      }
+      let text = "";
+      try {
+        text = decodeBase64Utf8(payload);
+      } catch {
+        return true;
+      }
+      if (!text) return true; // never erase the user's clipboard on an empty payload
+      this.lastOsc52Text = text;
+      this.lastOsc52AtMs = Date.now();
+      void copyTextToClipboard(text).then((ok) => {
+        this.callbacks.onCopyFeedback?.(ok, ok ? "Copied" : "Selected — tap Copy or press Cmd+C");
+      });
+      return true;
+    });
   }
 
   private getRecentOsc52(): string {
