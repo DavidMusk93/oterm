@@ -730,6 +730,10 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
   const cancelScroll = () => {
     cancelMomentum();
     cancelLocalMomentum();
+    if (dragPumpRaf !== null) {
+      window.cancelAnimationFrame(dragPumpRaf);
+      dragPumpRaf = null;
+    }
   };
 
   const returnToLive = () => {
@@ -819,7 +823,7 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     if (kind === "copy") {
       // A pending copy-mode entry report fires on any upward deficit,
       // however small, so the entry repaint happens at gesture start.
-      if (acc < 0 && copyEntryPending && !opts.inCopyMode?.()) return true;
+      if (acc < 0 && copyEntryPending && serverNet <= 0) return true;
       return Math.abs(acc) >= Math.max(16, h * 5);
     }
     return Math.abs(acc) >= serverStepPx(velocity);
@@ -848,7 +852,6 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
       emitLines(up, 1, lastCol, lastRow, alt);
       return true;
     }
-    if (now - lastEmitTs < 16) return false;
     if (kind === "copy") {
       const step = Math.max(16, h * 5);
       // Copy-mode entry report: the first wheel-up sent while the pane is
@@ -858,20 +861,43 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
       // on step-gated attempts would re-emit "free" reports that, once
       // tmux actually is in copy-mode, each scroll a real 5 lines
       // (measured: 350px agy swipe -> 145 lines travelled).
-      if (up && copyEntryPending && !opts.inCopyMode?.()) {
+      //
+      // Entry detection uses OUR OWN net-wheel account (serverNet<=0),
+      // not the ctx `in_copy_mode` flag: ctx polls every ~2s, so right
+      // after WE exit copy-mode (unwind decrements serverNet to 0
+      // immediately) the flag is stale-true for up to 2s — every rapid
+      // scroll-up/down/up cycle in that window ate its entry report as a
+      // counted one and short gestures scrolled nothing. The opposite
+      // stale case (pane entered copy-mode via PageUp/another device
+      // while serverNet<=0) costs one 5-line over-scroll — rarer and
+      // self-evidently bounded. Pending is consumed only by an actual
+      // emit (entry or counted), never by a step-gate refusal.
+      if (up && copyEntryPending && serverNet <= 0) {
         copyEntryPending = false;
         lastEmitTs = now;
         emitLines(up, 1, lastCol, lastRow, false);
         return true;
       }
-      if (up) copyEntryPending = false;
-      if (Math.abs(acc) < step) return false;
-      acc -= Math.sign(acc) * step;
-      lastEmitTs = now;
-      emitLines(up, 1, lastCol, lastRow, false);
-      return true;
+      // Counted emits on a generation-time budget: when touch delivery
+      // batches into a few large jumps (saturated main thread), one call
+      // may owe several reports — emit up to the elapsed-time budget so
+      // the finger is followed during the drag itself instead of waiting
+      // for momentum/touchend. tmux counts burst reports identically
+      // (5 lines each), so catch-up bursts are exact, not approximate.
+      let emitted = false;
+      while (Math.abs(acc) >= step) {
+        if (now - lastEmitTs < 16) break;
+        if (up) copyEntryPending = false;
+        acc -= Math.sign(acc) * step;
+        lastEmitTs += 16;
+        if (lastEmitTs > now) lastEmitTs = now;
+        emitLines(up, 1, lastCol, lastRow, false);
+        emitted = true;
+      }
+      return emitted;
     }
     // Generic app-forwarded pane: adaptive step, one report per tick.
+    if (now - lastEmitTs < 16) return false;
     const step = serverStepPx(velForStep);
     if (Math.abs(acc) < step) return false;
     acc -= Math.sign(acc) * step;
@@ -880,14 +906,40 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     return true;
   };
 
-  const emitServerDelta = (deltaPx: number, col: number, row: number) => {
+  const emitServerDelta = (deltaPx: number, col: number, row: number, ts: number = performance.now()) => {
     if (cachedCell.height <= 0) return;
     acc += deltaPx;
     lastCol = col;
     lastRow = row;
-    tryEmit(performance.now());
+    // Pace drag-phase emits by event *generation* time (ev.timeStamp),
+    // not handler wall time: when the main thread is saturated (agy
+    // streaming repaints), touchmove delivery batches and queued events
+    // execute back-to-back with handler-time gaps of ~0ms — a wall-clock
+    // pacing gate then suppresses every emit and the finger appears
+    // frozen despite acc growing (measured on prod: 12 coalesced moves,
+    // one report sent). Generation timestamps keep the true cadence.
+    tryEmit(ts);
+    scheduleDragPump();
   };
 
+  // Drag-phase watchdog: if touchmove delivery stalls mid-gesture (main
+  // thread saturated by streaming repaints batches delivery; some stacks
+  // drop the touchend entirely when the target row is recycled), the
+  // accumulated deficit would strand until the next gesture. A rAF pump
+  // keeps emitting on the wall clock while the finger is down and a
+  // deficit remains; pi cadence is preserved because tryEmit's pi gate
+  // is wall-clocked here (arrival gaps stay >=100ms).
+  let dragPumpRaf: number | null = null;
+  const scheduleDragPump = () => {
+    if (dragPumpRaf !== null || !dragging) return;
+    const step = () => {
+      dragPumpRaf = null;
+      if (!dragging || mode !== "server") return;
+      tryEmit(performance.now());
+      if (hasDeficit()) dragPumpRaf = window.requestAnimationFrame(step);
+    };
+    dragPumpRaf = window.requestAnimationFrame(step);
+  };
   const startMomentum = () => {
     cancelMomentum();
     if (!opts.mouseMode() || cachedCell.height <= 0) return;
@@ -1096,7 +1148,7 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
           mode = "server";
           handedOff = true;
           acc = 0;
-          emitServerDelta(leftover, lastCol, lastRow);
+          emitServerDelta(leftover, lastCol, lastRow, ev.timeStamp);
         } else if (leftover > 0 && local.atBottom()) {
           // Reached live bottom locally: unwind any earlier hand-off.
           returnToLive();
@@ -1112,7 +1164,7 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     if (width <= 0 || height <= 0 || !cachedRect) return;
     const col = Math.max(1, Math.min(999, Math.floor((t.clientX - cachedRect.left) / width) + 1));
     const row = Math.max(1, Math.min(999, Math.floor((t.clientY - cachedRect.top) / height) + 1));
-    emitServerDelta(deltaPx, col, row);
+    emitServerDelta(deltaPx, col, row, ev.timeStamp);
   };
 
   element.addEventListener("touchstart", onStart, { passive: true });
