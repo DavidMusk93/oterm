@@ -133,14 +133,17 @@ export interface ScrollState {
 /**
  * Renderer policy.
  *
- * Default: WebGL everywhere, phones included. Measured on an iPhone 13
- * viewport (43×28 grid): one wheel/touch scroll step repaints the *whole* grid
- * with the DOM renderer — 449 mutation records / 852 node inserts per 8 steps —
- * while WebGL produces 55 mutations and zero row elements for the same frames.
- * The old "DOM on touch" default was a workaround for blank canvases after
- * backgrounding, which is now handled explicitly: a lost context falls back to
- * DOM immediately, retries WebGL once, and after a second loss remembers
- * `oterm_gl=0` so the device stays usable.
+ * Default: DOM renderer. This reverses the earlier WebGL-everywhere
+ * default, which was chosen when scrolling repainted the whole grid per
+ * step through tmux copy-mode (449 mutations / 8 steps DOM vs 55 WebGL).
+ * Scrolling no longer works that way — local-first scrolling is native
+ * compositor scrollTop (zero row rebuilds either way) and server-mode
+ * reports are clock-paced — while *streaming* (agy executing at ~20
+ * redraws/s) makes WebGL the jitter source: every redraw re-uploads
+ * dirty glyph rows to the texture atlas, measured at 167 longtasks /
+ * 12.3s of main-thread time in 15s where DOM had zero (same workload,
+ * ?gl=0 vs default). DOM degrades gracefully because the browser's own
+ * text layout is heavily cached. WebGL remains available via ?gl=1.
  *
  * Override with ?gl=1 / ?gl=0 (the query string wins and is not persisted).
  */
@@ -155,9 +158,9 @@ export function wantsWebgl(): boolean {
   try {
     if (localStorage.getItem(GL_DISABLED_KEY) === "1") return false;
   } catch {
-    // private mode / storage disabled: just try WebGL
+    // private mode / storage disabled: DOM default stands
   }
-  return true;
+  return false;
 }
 
 const GL_DISABLED_KEY = "oterm_gl_disabled";
