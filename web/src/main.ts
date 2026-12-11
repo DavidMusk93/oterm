@@ -149,6 +149,9 @@ class OtermApp {
   private backendLabel = "";
   private backendHost = "";
   private lastSentSize = "";
+  /// Geometry WE last authored via RESIZE (distinct from lastSentSize,
+  /// which onSessionInfo also writes — ownership checks must use this).
+  private claimedGridSize = "";
   private lastCtx = { cwd: "", branch: "", proc: "" };
   private warpDraftBySession = new Map<string, string>();
   private sheetOpen = false;
@@ -333,6 +336,7 @@ class OtermApp {
         const size = `${cols}x${rows}`;
         if (size === this.lastSentSize) return;
         this.lastSentSize = size;
+        this.claimedGridSize = size;
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
           this.ws.send(encodeResize(cols, rows));
         }
@@ -566,9 +570,9 @@ class OtermApp {
     window.addEventListener("online", ensureConnected);
     window.addEventListener("focus", () => {
       ensureConnected();
-      if (this.authenticated && this.followingPane) {
-        this.fitSessionToScreen();
-      }
+      // NOTE: no grid reclaim on focus. Merely opening/focusing this
+      // device must not resize the session out from under another
+      // device's screen (see onSessionInfo).
     });
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
@@ -585,9 +589,8 @@ class OtermApp {
           }
           this.mobile.setKeyboardActive(false);
         }
-        if (this.authenticated && this.followingPane) {
-          this.fitSessionToScreen();
-        }
+        // No grid reclaim on visibility regain either (see onSessionInfo):
+        // opening this tab must not reflow another device's screen.
       } else {
         // Never leave the last keystroke sitting in the batch buffer, and take a
         // cache snapshot while the page is still allowed to do work.
@@ -749,9 +752,6 @@ class OtermApp {
           // Open synchronously first while user-gesture activation is fresh (critical on iOS Safari).
           this.view.openMobileKeyboard();
           this.mobile.setKeyboardActive(true);
-          if (this.followingPane && document.visibilityState === "visible") {
-            this.fitSessionToScreen();
-          }
         }
         return;
       }
@@ -865,9 +865,9 @@ class OtermApp {
         if (this.effectiveRenderMode === "blocks") return;
         const target = ev.target as HTMLElement | null;
         if (isInteractiveTarget(target)) return;
-        if (this.followingPane && document.visibilityState === "visible") {
-          this.fitSessionToScreen();
-        }
+        // Tapping the terminal deliberately does not reclaim the grid:
+        // the other device's layout/scroll state survives this device
+        // merely being opened and used. Explicit size-badge tap claims.
         if (ev.pointerType === "touch") return;
         this.view.focus();
       },
@@ -1521,6 +1521,7 @@ class OtermApp {
     this.pendingInputBytes = 0;
     // Grid may differ on the new session; force a fresh size negotiation.
     this.lastSentSize = "";
+    this.claimedGridSize = "";
     this.renderSessions();
     this.closeSessionSheet();
     // One xterm view is shared by all sessions: either paint this device's cached
@@ -1700,22 +1701,43 @@ class OtermApp {
     this.sizeBadge.textContent = `${cols}×${rows}`;
 
     if (cols === cur.cols && rows === cur.rows) {
-      // We own this grid cleanly at our own readable font size.
-      this.followingPane = false;
-      this.view.setFollowingPane(false);
+      // Dimensions match — but dimensions alone don't say who owns the
+      // grid. Only clear following when WE authored this geometry (we
+      // sent it as RESIZE). If another device's grid merely equals our
+      // current term size (e.g. right after adoptGrid), following must
+      // stay sticky: otherwise the next keyboard-open fitNow would emit
+      // a RESIZE and reflow the session under the other device.
+      if (this.claimedGridSize === `${cols}x${rows}`) {
+        this.followingPane = false;
+        this.view.setFollowingPane(false);
+        this.sizeBadge.classList.remove("claimable");
+      }
       return;
     }
 
-    // Another active client resized the session: adopt its grid passively at
-    // our own readable font size (never crushing font). As soon as the user
-    // focuses or interacts with this tab, `fitSessionToScreen()` reclaims our
-    // native viewport cleanly.
+    // Another client owns this grid: adopt it passively at our own readable
+    // font size (never crushing font). We deliberately do NOT reclaim on
+    // focus/typing/tap — merely opening or using this device must not
+    // resize the session out from under the other device (tmux reflow is
+    // lossy; their layout and scroll state would be destroyed). Reclaim
+    // paths: explicit size-badge tap, or becoming sole viewer below.
+    if ((info.clients ?? 99) <= 1) {
+      // Sole viewer: nobody else to disturb — fit freely to this screen.
+      this.fitSessionToScreen();
+      return;
+    }
     const colsChanged = cols !== cur.cols;
     if (colsChanged) this.bufferTrusted = false;
     this.localEcho?.clear();
     this.autocomplete?.clear();
     this.followingPane = true;
     this.view.setFollowingPane(true);
+    // Surface the explicit claim affordance (hidden on phones otherwise):
+    // tapping the badge fits the session to THIS screen, by choice.
+    this.sizeBadge.classList.add("claimable");
+    // Stash reading position BEFORE adoptGrid's local reflow rewrites it:
+    // the resync snapshot must land where the user was scrolled.
+    this.view.stashScrollPosition();
     this.view.adoptGrid(cols, rows);
     if (colsChanged) {
       this.attachGrid(cols, rows, 0n);
@@ -1724,16 +1746,28 @@ class OtermApp {
   }
 
   /**
-   * Claims this device's readable viewport as the active session grid
-   * (`window-size latest` model). Called on explicit click, window focus, or
-   * user input when another device previously resized the session.
+   * Claims this device's readable viewport as the active session grid.
+   * Reached only by explicit user action (size-badge tap) or automatically
+   * when this is the sole viewer (onSessionInfo) — never from focus,
+   * visibility, or input, so a second device opening cannot reflow the
+   * first device's screen.
    */
   private fitSessionToScreen(): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.activeSessionId) return;
     this.followingPane = false;
+    this.sizeBadge.classList.remove("claimable");
     this.view.setFollowingPane(false);
-    // `fitNow()` emits `onResize`, which sends `OP_RESIZE` when dimensions change.
-    this.view.fitNow();
+    this.view.stashScrollPosition();
+    // `fitNow()` emits `onResize` only when the LOCAL term dims change; if
+    // the pane grid differs from our fit while local dims already match it
+    // (fresh load after another device created the session), no RESIZE
+    // would ever be sent and the pane stays mismatched forever. Send
+    // explicitly — the server no-ops when the size already matches.
+    const { cols, rows } = this.view.fitNow();
+    this.lastSentSize = `${cols}x${rows}`;
+    this.claimedGridSize = `${cols}x${rows}`;
+    this.ws.send(encodeResize(cols, rows));
+    this.sizeBadge.textContent = `${cols}×${rows}`;
   }
 
   /**
@@ -2393,6 +2427,7 @@ class OtermApp {
     // made that heuristic false-positive on busy sessions).
     this.attachedSessionId = null;
     this.followingPane = false;
+    this.sizeBadge.classList.remove("claimable");
     this.osc133Active = false;
     this.ctxAltScreen = false;
     this.ctxEchoEnabled = true;
@@ -2558,9 +2593,10 @@ class OtermApp {
     ) {
       this.touchScroll.returnToLive();
     }
-    if (this.followingPane && document.visibilityState === "visible") {
-      this.fitSessionToScreen();
-    }
+    // NOTE: input deliberately does not reclaim the grid (wheel reports
+    // included). Typing/scrolling on this device must not reflow the
+    // session under another device. Sole-viewer auto-fit and the
+    // explicit size badge are the only reclaim paths (onSessionInfo).
     // Optimistic paint first: the glyph must appear now, not after the WAN RTT.
     this.localEcho?.onUserInput(data);
     this.autocomplete?.onUserInput();

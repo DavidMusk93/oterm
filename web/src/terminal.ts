@@ -227,6 +227,16 @@ export class OtermView {
   /// A full-screen replacement waiting for the parser to drain. Applying it while
   /// earlier bytes are still queued would let those bytes land *after* the reset
   /// and append a duplicate copy of the old screen.
+  /// True once the buffer holds an authoritative replica of the *current*
+  /// session (snapshot/cache paint completed). Gates scroll-preservation
+  /// across fullReset snapshots: a fresh session switch starts at the
+  /// bottom, a same-session resync (reconnect, geometry adopt) keeps the
+  /// reading position the user had.
+  private scrollPreserveOk = false;
+  /// Reading position stashed before a geometry change: xterm's own
+  /// reflow during adoptGrid changes scrollBackLines() before the resync
+  /// snapshot arrives, so the fullReset must restore this pre-reflow value.
+  private stashedScrollBack = -1;
   private pendingReset: { data: Uint8Array; endSeq: bigint } | null = null;
   /// The font size the user chose; adopting a pane grid may shrink below it but
   /// never grows past it (see fitGridToViewport).
@@ -544,6 +554,8 @@ export class OtermView {
    */
   public resetForSession(initialSeq = 0n): void {
     this.sessionEpoch += 1;
+    this.scrollPreserveOk = false;
+    this.stashedScrollBack = -1;
     this.writeQueue.length = 0;
     this.pendingReset = null;
     this.inFlightWrites = 0;
@@ -559,6 +571,27 @@ export class OtermView {
   }
 
   /**
+   * Scrolls to a buffer line after the post-write viewport sync settles.
+   * A scrollToLine issued inside a term.write callback is overwritten by
+   * xterm's next-frame DOM<->buffer viewport sync (measured: viewport
+   * snaps back to line 0 after a fullReset snapshot). Deferring two
+   * frames lets that sync land first; the scroll then sticks (animated).
+   */
+  private scrollToLineAfterPaint(line: number): void {
+    const epoch = this.sessionEpoch;
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        if (epoch !== this.sessionEpoch) return;
+        try {
+          this.term.scrollToLine(line);
+        } catch {
+          // ignore
+        }
+      })
+    );
+  }
+
+  /**
    * Paints a cached **server snapshot** (the exact bytes the server sends for a
    * full reset) and restores the reading position. Because it is server-authored
    * and stored with its own `end_seq`, resuming with a delta from that offset is
@@ -571,9 +604,10 @@ export class OtermView {
     try {
       this.term.write(data, () => {
         if (epoch !== this.sessionEpoch) return;
+        this.scrollPreserveOk = true;
         if (scrollBack <= 0) return;
         const buf = this.term.buffer.active;
-        this.term.scrollToLine(Math.max(0, buf.baseY - scrollBack));
+        this.scrollToLineAfterPaint(Math.max(0, buf.baseY - scrollBack));
       });
     } catch {
       // A corrupt cache must never break the session: the next snapshot wins.
@@ -601,6 +635,11 @@ export class OtermView {
     return Math.max(0, buf.baseY - buf.viewportY);
   }
 
+  /** Remember the reading position across an impending geometry change. */
+  public stashScrollPosition(): void {
+    this.stashedScrollBack = this.scrollBackLines();
+  }
+
   public writeChunk(data: Uint8Array, endSeq: bigint, fullReset = false): void {
     const SLICE_SIZE = 32 * 1024;
     if (fullReset && !this.isIdle) {
@@ -623,9 +662,19 @@ export class OtermView {
         return;
       }
     }
+    let preserveSb = 0;
     if (fullReset) {
       // Preserve bracketed paste mode across fullReset so multi-line paste never breaks
       const hadBracketedPaste = this.term.modes.bracketedPasteMode;
+      // Same-session resync (reconnect / geometry adopt by the other
+      // device): remember the reading position before the reset so the
+      // fresh snapshot lands where the user was scrolled, not at the
+      // bottom. Fresh session switches have scrollPreserveOk=false and
+      // correctly start at the live bottom.
+      if (this.stashedScrollBack >= 0) {
+        preserveSb = this.stashedScrollBack;
+        this.stashedScrollBack = -1;
+      } else if (this.scrollPreserveOk) preserveSb = this.scrollBackLines();
       // Drop any stale queued slices when converging to a fresh collapsed snapshot
       this.writeQueue.length = 0;
       this.term.reset();
@@ -645,6 +694,13 @@ export class OtermView {
       this.term.write(data, () => {
         if (epoch !== this.sessionEpoch) return;
         this.inFlightWrites = Math.max(0, this.inFlightWrites - 1);
+        if (fullReset) {
+          this.scrollPreserveOk = true;
+          if (preserveSb > 0) {
+            const buf = this.term.buffer.active;
+            this.scrollToLineAfterPaint(Math.max(0, buf.baseY - preserveSb));
+          }
+        }
         this.callbacks.onAck(endSeq, len);
         this.emitScrollState();
         this.callbacks.onRendered?.();

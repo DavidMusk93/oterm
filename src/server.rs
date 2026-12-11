@@ -665,18 +665,22 @@ async fn ws_handler(
 
 struct ClientGuard {
     session: Arc<TerminalSession>,
+    events: broadcast::Sender<SessionInfo>,
 }
 
 impl ClientGuard {
-    fn new(session: Arc<TerminalSession>) -> Self {
+    fn new(session: Arc<TerminalSession>, events: broadcast::Sender<SessionInfo>) -> Self {
         session.inc_clients();
-        Self { session }
+        Self { session, events }
     }
 }
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
         self.session.dec_clients();
+        // Viewer count changed: remaining clients learn it via OP_SESSION
+        // (their sole-viewer auto-fit depends on an accurate count).
+        let _ = self.events.send(self.session.info());
     }
 }
 
@@ -788,31 +792,27 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
 
                                 // Detach previous if switching tabs on same socket
                                 drop(attached.take());
-                                // First-principles `window-size latest` model (same as tmux):
-                                // the newly-attaching active viewer sets the session's grid
-                                // synchronously so the snapshot captured right below is
-                                // guaranteed to be wrapped for the client's exact viewport.
-                                let resized = if req.cols >= 2 && req.rows >= 1 {
-                                    let sess_r = Arc::clone(&sess);
-                                    tokio::task::spawn_blocking(move || {
-                                        sess_r.resize(req.cols, req.rows).unwrap_or(false)
-                                    })
-                                    .await
-                                    .unwrap_or(false)
-                                } else {
-                                    false
-                                };
+                                // The grid belongs to the session: decided at
+                                // creation, changed only by explicit RESIZE.
+                                // Attaching must NEVER resize the pane — opening
+                                // the phone while the desktop is mid-session used
+                                // to shrink/reflow the desktop's screen (tmux
+                                // reflow is lossy) and destroy its scroll state.
+                                // The info frame below advertises the real grid;
+                                // the attacher adopts it passively (font scale)
+                                // and may claim explicitly via its size badge.
+                                // (Restores the pre-1909fc5 invariant.)
+                                //
                                 // Push cwd/fg-process/alt-screen state immediately instead of
                                 // waiting up to 2s: the client gates predictive local echo and
                                 // the context bar on this frame.
                                 ctx_tick.reset();
-                                // If the grid width/height changed, always send a fresh
-                                // collapsed snapshot authored for the new grid (never a
-                                // stale-width delta).
-                                let effective_last_seq = if resized { 0 } else { req.last_seq };
-                                let (rx, slice) = sess.subscribe_and_slice(effective_last_seq);
+                                let (rx, slice) = sess.subscribe_and_slice(req.last_seq);
                                 let (brx, block_snap) = sess.subscribe_blocks();
-                                let guard = ClientGuard::new(Arc::clone(&sess));
+                                let guard = ClientGuard::new(
+                                    Arc::clone(&sess),
+                                    state.session_events.clone(),
+                                );
 
                                 let info = sess.info();
                                 let info_frame = encode_json_frame(OP_SESSION, &info);
@@ -824,9 +824,9 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                     break;
                                 }
                                 block_rx = Some(brx);
-                                if resized {
-                                    let _ = state.session_events.send(info);
-                                }
+                                // Viewer count changed: broadcast so every client
+                                // learns the new count (sole-viewer auto-fit).
+                                let _ = state.session_events.send(info.clone());
 
                                 match slice {
                                     ReplaySlice::UpToDate { end_seq } => {
