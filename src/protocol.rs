@@ -87,6 +87,10 @@ pub struct ContextPayload {
     /// (tmux does not consume it as copy-mode scrolling).
     #[serde(default)]
     pub mouse_active: bool,
+    /// Pane is in tmux copy-mode: wheel reports scroll the copy-mode
+    /// snapshot (5 lines/report), not the app.
+    #[serde(default)]
+    pub in_copy_mode: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

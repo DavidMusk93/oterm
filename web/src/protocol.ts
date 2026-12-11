@@ -57,6 +57,7 @@ export interface ContextInfo {
   echo_enabled?: boolean;
   /** Pane app requested mouse reporting: wheel forwards to the app. */
   mouse_active?: boolean;
+  in_copy_mode?: boolean;
 }
 
 export interface WarpBlock {

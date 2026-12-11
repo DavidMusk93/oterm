@@ -616,6 +616,14 @@ export interface TouchScrollOptions {
    */
   piWheelMode?: () => boolean;
   /**
+   * True when the tmux pane is currently in copy-mode (server ctx
+   * `pane_in_mode`, polled every ~2s so it can lag a gesture behind).
+   * While in copy-mode every wheel report is consumed by tmux copy-mode
+   * (5 lines/report) regardless of app/pi modes, and the first wheel-up
+   * of a gesture is NOT a copy-mode entry report (those scroll 0 lines).
+   */
+  inCopyMode?: () => boolean;
+  /**
    * Fires on transitions of server-side (tmux copy-mode) engagement: true
    * after a past-the-buffer hand-off sends wheel-ups, false once they are
    * unwound. Lets the UI keep its "↓ Latest" affordance visible in exactly
@@ -661,7 +669,12 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
   /// alt-bit ups). serverNet remains their sum for engagement purposes.
   let netAlt = 0;
   let netPlain = 0;
-  let lastPiEmitTs = 0;
+  let lastEmitTs = 0;
+  /// True until this gesture's first wheel-up has been emitted. When the
+  /// pane is not in copy-mode yet, that first report only *enters*
+  /// copy-mode and scrolls 0 lines (verified against tmux 3.3a: entry
+  /// report leaves scroll_position at 0, subsequent reports move 5).
+  let copyEntryPending = true;
   /// True once this gesture handed off from local scrolling to tmux
   /// copy-mode (past the top of the local buffer): those reports are always
   /// copy-mode calibrated, never app-wheel calibrated.
@@ -728,113 +741,159 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
   };
 
   /**
-   * Converts a desired local scroll delta (px, + = toward live) into tmux
-   * wheel reports. Each SGR report scrolls 5 lines in tmux copy-mode, so one
-   * report per ~4.5 cells keeps visual distance ~1:1 without skipping blocks
-   * of history. Used only past the top of the local buffer (or wholesale in
-   * alt-screen, where there is no local buffer to scroll).
+   * Which consumer will eat the next wheel report. This is the ONLY
+   * place the calibration decision is made, re-evaluated per emit:
+   *  - "copy": tmux copy-mode, exactly 5 lines per report, pacing events
+   *    does not change the count. Covers hand-offs, panes already in
+   *    copy-mode, and every non-app-forwarded pane.
+   *  - "pi": pi's WheelScrollAccelerator. Deterministic only if report
+   *    gaps stay >=100ms: then the accelerator always yields 1 base line,
+   *    so plain = 1 line and Alt-bit = 5 lines, every time. Bursts or
+   *    mixed pacing make lines/report depend on arrival timing (the
+   *    recurring pi regression: velocity-formula steps assumed evenly
+   *    paced reports, emission was bursty, pi saw burst gaps and moved
+   *    a fraction of the finger distance while repainting on every
+   *    report). So pi emission is clock-paced at 100ms, at most one
+   *    report per tick, type chosen by accumulated line deficit.
+   *  - "app": any other mouse-reporting app (unknown lines/report).
+   *    Keeps the velocity-adaptive step as a best guess.
+   * Finger distance itself is accounted exactly in `acc` (px) — no
+   * velocity estimate feeds the copy/pi distance math any more.
    */
+  const wheelKind = (): "copy" | "pi" | "app" => {
+    if (handedOff || opts.inCopyMode?.()) return "copy";
+    if (opts.piWheelMode?.()) return "pi";
+    if (opts.appWheelMode?.()) return "app";
+    return "copy";
+  };
+
   /**
-   * Pixels of finger travel per wheel report.
-   *
-   * Copy-mode (tmux): every report scrolls exactly 5 lines, so ~4.5 cells
-   * per report tracks the finger 1:1.
-   *
-   * App-forwarded (pi): pi's WheelScrollAccelerator turns report *rate*
-   * into lines — 1 line at ≥100ms gaps, ~100/gapMs lines when faster
-   * (cap 6). With reports-per-second r = v/step and step = s·cellH, lines
-   * per report ≈ r/10, so content speed = r·(r/10)·cellH settles at the
-   * finger speed v when s = sqrt(v / (10·cellH)) cells. Measured before
-   * this calibration: a 400px swipe produced 4 reports / 4 lines of pi
-   * travel (21% of finger distance — the "dragging through mud" feel).
-   * For fixed-lines-per-report apps the same formula lands within
-   * ~50–140% of finger distance instead of a flat 4.5x under-scroll.
+   * Pixels of finger travel per wheel report for generic app-forwarded
+   * panes only (pi and copy-mode are exact and don't use this). The
+   * sqrt-velocity step targets apps whose lines/report grows with
+   * report rate; for fixed lines/report apps it lands within roughly
+   * 50-140% of finger distance.
    */
   const serverStepPx = (velPxPerMs: number): number => {
     const h = cachedCell.height;
-    if (handedOff || !opts.appWheelMode?.()) return Math.max(44, h * 4.5);
+    if (h <= 0) return 44;
     const v = Math.abs(velPxPerMs) * 1000; // px/s
-    if (v < 40 || h <= 0) return Math.max(16, h);
+    if (v < 40) return Math.max(16, h);
     const cells = Math.min(6, Math.max(1, Math.sqrt(v / (10 * h))));
     return Math.max(16, cells * h);
   };
 
-  const emitServerDelta = (deltaPx: number, col: number, row: number) => {
-    const { height } = cachedCell;
-    if (height <= 0) return;
-    acc += deltaPx;
-    // pi fast path: at swipe speeds use alt-bit reports (5 lines each,
-    // paced ≥100ms so pi's accelerator stays at 1×5 lines/report).
-    // Measured motivation: 19 plain reports repainted ~48KB with frame
-    // p95 of 67ms; the same distance as alt-bit needs ~4 reports.
-    const piAlt =
-      !handedOff && !!opts.piWheelMode?.() && Math.abs(velocity) * 1000 >= 250;
-    const step = piAlt ? Math.max(16, height * 5) : serverStepPx(velocity);
-    const steps = Math.trunc(Math.abs(acc) / step);
-    if (steps > 0) {
-      const now = performance.now();
-      if (piAlt && now - lastPiEmitTs < 100) return; // paced; acc carries
-      const up = acc < 0; // wanting older lines
-      // Cap per event for burst control, but only subtract what was
-      // actually emitted — the old code subtracted all `steps`, silently
-      // discarding finger distance on fast swipes (permanent under-scroll
-      // that no later event could repay). Alt-bit emits at most 1/event:
-      // pacing already spreads them, bursts would just stack repaints.
-      const emit = piAlt ? 1 : Math.min(steps, 3);
-      acc -= (up ? -1 : 1) * emit * step;
-      lastCol = col;
-      lastRow = row;
-      if (piAlt) lastPiEmitTs = now;
-      emitLines(up, emit, col, row, piAlt);
+  /** True when `acc` holds at least one report's worth of travel. */
+  const hasDeficit = (): boolean => {
+    const h = cachedCell.height;
+    if (h <= 0 || acc === 0) return false;
+    const kind = wheelKind();
+    if (kind === "pi") return Math.abs(acc) >= h;
+    if (kind === "copy") {
+      // A pending copy-mode entry report fires on any upward deficit,
+      // however small, so the entry repaint happens at gesture start.
+      if (acc < 0 && copyEntryPending && !opts.inCopyMode?.()) return true;
+      return Math.abs(acc) >= Math.max(16, h * 5);
     }
+    return Math.abs(acc) >= serverStepPx(velocity);
+  };
+
+  /**
+   * Emits at most one wheel report from the accumulated finger distance
+   * `acc`, honouring the per-kind pacing (pi: >=100ms between reports;
+   * copy/app: >=16ms). Returns true when a report went out. Distance is
+   * subtracted only for reports that actually scroll that much: a
+   * copy-mode entry report scrolls 0 lines and is free.
+   */
+  const tryEmit = (now: number, velForStep: number = velocity): boolean => {
+    const h = cachedCell.height;
+    if (h <= 0 || acc === 0) return false;
+    const kind = wheelKind();
+    const up = acc < 0; // wanting older lines
+    if (kind === "pi") {
+      if (now - lastEmitTs < 100) return false;
+      const deficitLines = Math.abs(acc) / h;
+      if (deficitLines < 1) return false;
+      const alt = deficitLines >= 5;
+      const lines = alt ? 5 : 1;
+      acc -= Math.sign(acc) * lines * h;
+      lastEmitTs = now;
+      emitLines(up, 1, lastCol, lastRow, alt);
+      return true;
+    }
+    if (now - lastEmitTs < 16) return false;
+    if (kind === "copy") {
+      const step = Math.max(16, h * 5);
+      // Copy-mode entry report: the first wheel-up sent while the pane is
+      // NOT yet in copy-mode only enters it (0 lines scrolled), so it must
+      // not deduct from `acc`. It fires on any upward deficit, however
+      // small, and consumes the pending flag permanently — restoring it
+      // on step-gated attempts would re-emit "free" reports that, once
+      // tmux actually is in copy-mode, each scroll a real 5 lines
+      // (measured: 350px agy swipe -> 145 lines travelled).
+      if (up && copyEntryPending && !opts.inCopyMode?.()) {
+        copyEntryPending = false;
+        lastEmitTs = now;
+        emitLines(up, 1, lastCol, lastRow, false);
+        return true;
+      }
+      if (up) copyEntryPending = false;
+      if (Math.abs(acc) < step) return false;
+      acc -= Math.sign(acc) * step;
+      lastEmitTs = now;
+      emitLines(up, 1, lastCol, lastRow, false);
+      return true;
+    }
+    // Generic app-forwarded pane: adaptive step, one report per tick.
+    const step = serverStepPx(velForStep);
+    if (Math.abs(acc) < step) return false;
+    acc -= Math.sign(acc) * step;
+    lastEmitTs = now;
+    emitLines(up, 1, lastCol, lastRow, false);
+    return true;
+  };
+
+  const emitServerDelta = (deltaPx: number, col: number, row: number) => {
+    if (cachedCell.height <= 0) return;
+    acc += deltaPx;
+    lastCol = col;
+    lastRow = row;
+    tryEmit(performance.now());
   };
 
   const startMomentum = () => {
     cancelMomentum();
     if (!opts.mouseMode() || cachedCell.height <= 0) return;
-    // Step is recomputed per tick (serverStepPx): copy-mode keeps the
-    // fixed 4.5-cell calibration (5 lines/report); app-forwarded mode
-    // adapts to the decaying velocity so total travel stays ~1:1.
-    const appWheel = !handedOff && !!opts.appWheelMode?.();
-    let vel = Math.max(appWheel ? -4 : -2.2, Math.min(appWheel ? 4 : 2.2, velocity));
-    if (Math.abs(vel) < 0.35) return;
-    // App-wheel flicks may glide further (the app absorbs the reports at
-    // its own rate); copy-mode keeps the tighter cap+decay so a flick
-    // cannot skip hundreds of history lines in a few frames.
-    const friction = appWheel ? 0.93 : 0.88;
-    const piMode = !handedOff && !!opts.piWheelMode?.();
-    let mAcc = 0;
+    const kind = wheelKind();
+    let vel = Math.max(
+      kind === "copy" ? -2.2 : -4,
+      Math.min(kind === "copy" ? 2.2 : 4, velocity)
+    );
+    // Nothing to do: no release velocity and no paced-emitter backlog.
+    // (The old 0.35px/ms floor silently dropped medium flicks entirely;
+    // with exact acc accounting the integral below determines travel:
+    // slow releases simply add a few px.)
+    if (Math.abs(vel) < 0.1 && !hasDeficit()) return;
+    // Copy-mode flicks keep the tighter cap+decay so they cannot skip
+    // hundreds of history lines; app/pi flicks glide further.
+    const friction = kind === "copy" ? 0.88 : 0.93;
     let prevTs = performance.now();
     let ticks = 0;
     const tick = (now: number) => {
       const dt = Math.min(32, Math.max(1, now - prevTs));
       prevTs = now;
-      mAcc += -vel * dt; // finger velocity -> scrollTop delta (down-finger = history)
+      // Release velocity becomes additional finger-equivalent distance
+      // in `acc`; the paced emitter (tryEmit) turns it into reports at
+      // the kind's cadence, so a pi backlog drains over ~100ms ticks
+      // after the velocity itself has decayed.
+      acc += -vel * dt; // finger velocity -> scrollTop delta (down-finger = history)
       vel *= Math.pow(friction, dt / 16);
-      // pi: alt-bit paced emits while fast, plain adaptive emits once slow;
-      // keep ticking after vel decays until mAcc drains (paced emits during
-      // the drag left a backlog that momentum must repay, else flicks
-      // stop a screenful short).
-      const piAlt = piMode && Math.abs(vel) * 1000 >= 250;
-      const step = piAlt
-        ? Math.max(16, cachedCell.height * 5)
-        : serverStepPx(vel);
-      const steps = Math.trunc(Math.abs(mAcc) / step);
-      if (steps > 0) {
-        const up = mAcc < 0;
-        const paced = piAlt && now - lastPiEmitTs < 100;
-        if (!paced) {
-          const emit = piAlt ? 1 : Math.min(steps, 2);
-          mAcc -= (up ? -1 : 1) * emit * step;
-          if (piAlt) lastPiEmitTs = now;
-          emitLines(up, emit, lastCol, lastRow, piAlt);
-        }
-      }
+      tryEmit(now, vel);
       ticks++;
       if (
         opts.mouseMode() &&
-        ticks < 600 &&
-        (Math.abs(vel) >= 0.12 || (piMode && Math.abs(mAcc) >= step))
+        ticks < 900 &&
+        (Math.abs(vel) >= 0.1 || hasDeficit())
       ) {
         momentumRaf = window.requestAnimationFrame(tick);
       } else {
@@ -902,13 +961,17 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     dragging = false;
     const finishedMode = mode;
     mode = "undecided";
-    acc = 0;
-    if (wasDragging && performance.now() - lastMoveTs < 90) {
+    // NOTE: `acc` is deliberately NOT zeroed here. Paced emission may
+    // have left a backlog (pi's 100ms cadence) that momentum below must
+    // drain — zeroing it (the old behaviour) silently discarded finger
+    // distance on every flick. onStart resets it for the next gesture.
+    if (finishedMode === "server") {
+      // Always enter momentum handling; it self-gates on velocity/deficit.
+      startMomentum();
+    } else if (wasDragging && performance.now() - lastMoveTs < 90) {
       if (finishedMode === "local") {
         if (local?.atBottom()) returnToLive();
         startLocalMomentum();
-      } else if (finishedMode === "server") {
-        startMomentum();
       }
     } else if (finishedMode === "local" && local?.atBottom()) {
       returnToLive();
@@ -939,7 +1002,11 @@ export function initTouchScroll(opts: TouchScrollOptions): TouchScrollController
     local = null;
     acc = 0;
     handedOff = false;
-    lastPiEmitTs = 0;
+    copyEntryPending = true;
+    // NOTE: lastEmitTs intentionally survives across gestures — pi's
+    // accelerator reads inter-report gaps, and a fresh gesture's first
+    // report landing <100ms after the previous gesture's last would
+    // resurrect the burst-acceleration this pacing exists to prevent.
     // Cache layout geometry once on touchstart — zero DOM reads during touchmove!
     cachedCell = opts.cellSize();
     cachedRect = element.getBoundingClientRect();

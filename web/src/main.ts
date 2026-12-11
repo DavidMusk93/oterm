@@ -115,6 +115,7 @@ class OtermApp {
   private ctxAltScreen = false;
   private ctxEchoEnabled = true;
   private ctxMouseActive = false;
+  private ctxInCopyMode = false;
   private ws: WebSocket | null = null;
   private sessions: SessionInfo[] = [];
   private activeSessionId: string | null = localStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
@@ -526,6 +527,7 @@ class OtermApp {
       // speeds mobile.ts sends paced alt-bit reports so pi repaints a
       // handful of times instead of on every 1-line step.
       piWheelMode: () => this.ctxMouseActive && this.lastCtx.proc === "pi",
+      inCopyMode: () => this.ctxInCopyMode,
       onServerScrollEngaged: (engaged) => {
         this.serverScrollEngaged = engaged;
         const linesAbove = this.view?.scrollBackLines() ?? 0;
@@ -1510,6 +1512,7 @@ class OtermApp {
     this.activeSessionId = id;
     localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, id);
     this.lastCtx = { cwd: "", branch: "", proc: "" };
+    this.ctxInCopyMode = false;
     this.warpInput.setDraft(this.warpDraftBySession.get(id) ?? "", false);
     this.localEcho?.clear();
     this.autocomplete?.clear();
@@ -2157,6 +2160,7 @@ class OtermApp {
           this.ctxAltScreen = frame.info.alt_screen;
           this.ctxEchoEnabled = echoEnabled;
           this.ctxMouseActive = frame.info.mouse_active === true;
+          this.ctxInCopyMode = frame.info.in_copy_mode === true;
           this.warpInput?.setContext(frame.info.cwd, frame.info.git_branch);
           this.localEcho?.updateContext(frame.info.alt_screen, echoEnabled, frame.info.fg_command);
           this.autocomplete?.updateContext(shellSafe);
@@ -2392,6 +2396,7 @@ class OtermApp {
     this.osc133Active = false;
     this.ctxAltScreen = false;
     this.ctxEchoEnabled = true;
+    this.ctxInCopyMode = false;
     this.warpBlocks?.reset();
     this.updateRenderMode();
     this.view.setFollowingPane(false);
@@ -2541,12 +2546,15 @@ class OtermApp {
     if (!this.authenticated) return;
     // Typing means "live": if touch scrolling handed off into tmux copy-mode
     // (past the top of the local buffer), unwind it first so keystrokes land
-    // in the live pane, not in copy-mode. Wheel reports themselves (ours or
-    // xterm's own desktop-wheel forwarding) are exempt — they ARE the unwind.
+    // in the live pane, not in copy-mode. Mouse reports themselves (ours or
+    // xterm's own desktop-wheel forwarding) are exempt — they ARE the scroll
+    // machinery. The exemption must cover every SGR mouse prefix, including
+    // the Alt-bit wheel reports (72;/73;) mobile.ts sends for pi: when it
+    // only matched 64;/65;, each alt-bit report first triggered an unwind
+    // down that cancelled the previous report (pi fast swipes netted ~0).
     if (
       this.touchScroll &&
-      !data.startsWith("\x1b[<64;") &&
-      !data.startsWith("\x1b[<65;")
+      !data.startsWith("\x1b[<")
     ) {
       this.touchScroll.returnToLive();
     }
