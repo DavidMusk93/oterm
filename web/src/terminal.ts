@@ -164,6 +164,13 @@ export function wantsWebgl(): boolean {
 }
 
 const GL_DISABLED_KEY = "oterm_gl_disabled";
+/**
+ * Legibility floor for a font that has to be reduced to keep a wide adopted pane
+ * grid fully on screen. A grid that needs a smaller font than this is not worth
+ * shrinking for (10 px text is worse than a narrower grid), so the client claims
+ * the grid instead of adopting it — see OtermApp.onSessionInfo.
+ */
+const ADOPT_MIN_FONT = 12;
 
 export interface TerminalCallbacks {
   onInput: (data: string) => void;
@@ -254,6 +261,8 @@ export class OtermView {
   /// While true the grid belongs to the pane (another device / the smallest
   /// attached viewer): fit only the font, never re-negotiate cols/rows.
   private followingGrid = false;
+  /// Font size the visible grid had to shrink to (0 = preferred size is in use).
+  private adoptedFontSize = 0;
   private pumpScheduled = false;
   private dataEmittedSinceInput = false;
   private mobileKeyboardOpen = false;
@@ -846,13 +855,84 @@ export class OtermView {
     });
   }
 
+  /** CSS cell size as xterm actually lays the grid out (null while unmeasured). */
+  private cellCssSize(): { width: number; height: number } | null {
+    const core = (this.term as unknown as {
+      _core?: {
+        _renderService?: {
+          dimensions?: { css?: { cell?: { width: number; height: number } } };
+        };
+      };
+    })._core;
+    const cell = core?._renderService?.dimensions?.css?.cell;
+    if (cell && cell.width > 0 && cell.height > 0) return cell;
+    // Fallback: derive from the rendered screen (one cell = screen / cols).
+    const screen = this.screenElement();
+    if (screen && this.term.cols > 0 && this.term.rows > 0) {
+      const r = screen.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        return { width: r.width / this.term.cols, height: r.height / this.term.rows };
+      }
+    }
+    return null;
+  }
+
   /**
-   * Adopts another active viewer's grid (`cols` x `rows`) while strictly
-   * preserving the human's readable `preferredFontSize`.
+   * Cell width per font-size pixel, from a measurement taken while the current
+   * font size is in effect. Cell width tracks the font size linearly for the
+   * same stack, so one measurement predicts every candidate size — and unlike
+   * reading xterm's cell after `options.fontSize = n`, it never mixes a new
+   * size with a stale measurement.
+   */
+  private cellWidthPerPx(): number | null {
+    const cell = this.cellCssSize();
+    if (!cell) return null;
+    const current = this.term.options.fontSize || this.preferredFontSize;
+    return cell.width / Math.max(1, current);
+  }
+
+  /** Columns this container can show at the given font size (analytically). */
+  private colsAtFontSize(fontSize: number): number {
+    const rect = this.container.getBoundingClientRect();
+    const perPx = this.cellWidthPerPx();
+    if (!perPx || rect.width <= 0) return this.term.cols;
+    return Math.floor(rect.width / (perPx * fontSize));
+  }
+
+  /**
+   * Can this device actually display `cols` columns without hiding the right
+   * edge behind `overflow:hidden`?
+   *
+   * A clipped grid is not a cosmetic issue: the terminal then paints only its
+   * left part, so every line silently loses its tail ("the right side swallows
+   * characters"). The font may shrink to keep a wide pane grid visible, but
+   * only down to the same floor the font slider allows — below that the glyphs
+   * are not text anymore, so shrinking cannot be the answer.
+   */
+  public canDisplayGrid(cols: number): boolean {
+    return this.colsAtFontSize(this.adoptFloorFont()) >= cols;
+  }
+
+  /**
+   * Smallest font a wide adopted grid is allowed to cost: never below the
+   * legibility floor, and never above what the human actually chose (a 10 px
+   * preference stays 10 px). Shrinking past this is worse UX than simply fitting
+   * the session to the narrowest screen, so `canDisplayGrid` fails there.
+   */
+  private adoptFloorFont(): number {
+    return Math.min(ADOPT_MIN_FONT, this.preferredFontSize);
+  }
+
+  /**
+   * Adopts another active viewer's grid (`cols` x `rows`).
    *
    * First-principles rule: font size belongs to the human + device, NEVER to
-   * another device's column count. We never crush the font to 6px to cram a
-   * desktop grid onto a phone.
+   * another device's column count. A wide pane grid is shown at the preferred
+   * font when it fits; when it does not, the font is reduced only as far as the
+   * font slider's floor, so the whole grid stays visible instead of the right
+   * columns being clipped. When even the floor cannot show the grid, the caller
+   * must claim the grid instead (`canDisplayGrid` is false) — see the caller in
+   * `onSessionInfo`.
    */
   public adoptGrid(cols: number, rows: number): void {
     if (cols < 2 || rows < 1) return;
@@ -864,12 +944,56 @@ export class OtermView {
       if (this.term.cols !== cols || this.term.rows !== rows) {
         this.term.resize(cols, rows);
       }
+      this.fitFontToGrid(cols);
     } finally {
       this.adoptingGrid = false;
     }
     this.lastCols = this.term.cols;
     this.lastRows = this.term.rows;
     this.callbacks.onLayoutChanged?.();
+  }
+
+  /**
+   * Shrinks (never grows) the font until `cols` columns fit the container, with
+   * `ADOPT_MIN_FONT` as the hard floor. Called while adopting someone else's
+   * grid and right after a device-wide font change while following.
+   */
+  public fitFontToGrid(cols: number): void {
+    const rect = this.container.getBoundingClientRect();
+    const perPx = this.cellWidthPerPx();
+    const floor = this.adoptFloorFont();
+    let size = this.term.options.fontSize || this.preferredFontSize;
+    if (perPx && rect.width > 0) {
+      // Largest font whose cells still fit `cols` across the container.
+      const fits = Math.floor(rect.width / (perPx * cols));
+      size = Math.max(floor, Math.min(this.preferredFontSize, fits));
+      if (size !== this.term.options.fontSize) this.term.options.fontSize = size;
+    }
+    this.adoptedFontSize = size < this.preferredFontSize ? size : 0;
+    // Exact check once xterm has re-measured for the new size: the analytic
+    // estimate is linear, the real cell width can round up. Only ever shrinks.
+    const epoch = this.sessionEpoch;
+    requestAnimationFrame(() => {
+      if (epoch !== this.sessionEpoch) return;
+      const box = this.container.getBoundingClientRect();
+      if (box.width <= 0) return;
+      let s2 = this.term.options.fontSize || this.preferredFontSize;
+      let guard = 0;
+      while (s2 > floor && guard < 40) {
+        const cell = this.cellCssSize();
+        if (!cell) break;
+        if (this.term.cols * cell.width <= box.width + 0.5) break;
+        s2 -= 1;
+        this.term.options.fontSize = s2;
+        guard += 1;
+      }
+      if (guard > 0) this.adoptedFontSize = s2 < this.preferredFontSize ? s2 : 0;
+    });
+  }
+
+  /** True when the visible grid had to be font-shrunk to stay fully visible. */
+  public get isFontShrunkForGrid(): boolean {
+    return this.adoptedFontSize > 0;
   }
 
   /** Called when this client starts/stops following another active viewer's grid. */
@@ -908,6 +1032,9 @@ export class OtermView {
     if (this.term.options.fontSize !== this.preferredFontSize) {
       this.term.options.fontSize = this.preferredFontSize;
     }
+    // We are the size owner again: the grid is ours, so the font goes back to
+    // the human's choice (any shrink made while following no longer applies).
+    this.adoptedFontSize = 0;
     try {
       // FitAddon subtracts a phantom ~14px desktop scrollbar width even on
       // mobile (where scrollbars are 0px overlay), leaving an ugly blank strip
@@ -996,6 +1123,9 @@ export class OtermView {
     const clamped = Math.min(24, Math.max(10, size));
     this.preferredFontSize = clamped;
     this.term.options.fontSize = clamped;
+    // While following someone else's grid, a larger font must not push the
+    // right-hand columns out of view again: re-fit down to what still fits.
+    if (this.followingGrid) this.fitFontToGrid(this.term.cols);
     document.documentElement.style.setProperty("--warp-font-size", `${clamped}px`);
     try {
       localStorage.setItem(this.fontStorageKey, String(clamped));

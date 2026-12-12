@@ -236,6 +236,17 @@ class OtermApp {
   private lastCtx = { cwd: "", branch: "", proc: "" };
   private warpDraftBySession = new Map<string, string>();
   private sheetOpen = false;
+  /// Viewer count from the newest session frame. Advisory only: a broadcast can
+  /// be generated just before our own ATTACH increments it, so it is never used
+  /// on its own to conclude "I am alone" (see confirmSoleViewer).
+  private clientsNow = 0;
+  private soleViewerProbe: Promise<void> | null = null;
+  /// True once the human tapped the size badge: their grid choice outranks the
+  /// automatic "this screen cannot show that grid" fit.
+  private gridPinnedByUser = false;
+  /// Grid key already warned about, so a clipped very wide grid tells the human
+  /// once per geometry instead of on every session frame.
+  private gridWarnKey = "";
 
   /// Device-local screen cache: id -> serialized screen + the byte offset it
   /// corresponds to. Purely a head start; a server snapshot always wins.
@@ -845,6 +856,10 @@ class OtermApp {
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         ensureConnected();
+        // A backgrounded tab does not force the grid (another device may be in
+        // use). Coming back to the foreground is the moment to re-check whether
+        // this screen can show the session's columns at all.
+        this.reconcileGridWithScreen();
         // WebGL contexts can be dropped while backgrounded: re-acquire and
         // repaint instead of leaving a blank or DOM-rendered grid behind.
         this.view?.handleVisibility(true);
@@ -1083,7 +1098,12 @@ class OtermApp {
     // The size badge is the explicit "fit this session to my screen" action.
     this.sizeBadge.title = "Session grid (click to fit this session to this screen)";
     this.sizeBadge.style.cursor = "pointer";
-    this.sizeBadge.addEventListener("click", () => this.fitSessionToScreen());
+    this.sizeBadge.addEventListener("click", () => {
+      // Explicit choice by the human: keep THIS device's grid even if a
+      // narrower peer would otherwise auto-fit the session to itself.
+      this.gridPinnedByUser = true;
+      this.fitSessionToScreen();
+    });
 
     // Mobile session switcher (bottom sheet)
     this.sessionPill.addEventListener("click", () => this.openSessionSheet());
@@ -2014,6 +2034,7 @@ class OtermApp {
     const cur = this.view.gridSize();
     const cols = info.cols ?? cur.cols;
     const rows = info.rows ?? cur.rows;
+    this.clientsNow = info.clients ?? this.clientsNow;
     this.lastGridCols = cols;
     this.lastSentSize = `${cols}x${rows}`;
     this.sizeBadge.textContent = `${cols}×${rows}`;
@@ -2029,20 +2050,64 @@ class OtermApp {
         this.followingPane = false;
         this.view.setFollowingPane(false);
         this.sizeBadge.classList.remove("claimable");
+      } else if (this.followingPane && (info.clients ?? 99) <= 1) {
+        // We were following a grid someone else chose (possibly one that a
+        // narrower device forced on us) and are now alone: take our own screen
+        // back. Checked before the "does it fit" case below, because a
+        // too-narrow grid fits fine — it is simply not ours.
+        void this.confirmSoleViewerThenFit();
+      } else if (this.followingPane && !this.view.canDisplayGrid(cols)) {
+        // We are following a grid that no longer fits (the window was narrowed
+        // since). Take it back unless the human pinned this device's grid.
+        if (this.gridPinnedByUser) this.warnGridDoesNotFit(cols);
+        else this.fitSessionToScreen();
+      } else {
+        this.gridPinnedByUser = false;
+        this.gridWarnKey = "";
       }
       return;
     }
 
-    // Another client owns this grid: adopt it passively at our own readable
-    // font size (never crushing font). We deliberately do NOT reclaim on
-    // focus/typing/tap — merely opening or using this device must not
-    // resize the session out from under the other device (tmux reflow is
-    // lossy; their layout and scroll state would be destroyed). Reclaim
-    // paths: explicit size-badge tap, or becoming sole viewer below.
+    // Another client owns this grid: adopt it passively. We deliberately do NOT
+    // reclaim on focus/typing/tap — merely opening or using this device must not
+    // resize the session out from under the other device (tmux reflow is lossy;
+    // their layout and scroll state would be destroyed). Reclaim paths: explicit
+    // size-badge tap, becoming sole viewer, or a grid this screen cannot show.
     if ((info.clients ?? 99) <= 1) {
-      // Sole viewer: nobody else to disturb — fit freely to this screen.
-      this.fitSessionToScreen();
+      // Advertised as sole viewer. The `clients` field rides a broadcast that is
+      // generated before our own ATTACH increments it, so a freshly connected
+      // second device can see `clients=1` and then resize the session out from
+      // under the first one — the "opening the phone broke my desktop" bug.
+      // Confirm against the authoritative session list first.
+      void this.confirmSoleViewerThenFit();
       return;
+    }
+    if (!this.view.canDisplayGrid(cols)) {
+      // Adopting would paint a grid wider than this screen. `overflow:hidden`
+      // then cuts every line's tail — the "right side swallows characters"
+      // symptom — and no font above the legibility floor can avoid it. The only
+      // coherent answer is the one tmux gives with `window-size smallest`: the
+      // grid becomes what the narrowest attached device can actually show (every
+      // wider client can still display a narrower grid). Claimed once, not per
+      // focus/keystroke, so it cannot thrash a peer's layout.
+      // Only the device the human is actually looking at may force the grid:
+      // a backgrounded tab must never reflow the session someone else is using.
+      const mayClaim =
+        !this.gridPinnedByUser &&
+        (info.clients ?? 99) > 1 &&
+        document.visibilityState === "visible";
+      if (mayClaim) {
+        this.fitSessionToScreen();
+        const now = this.view.gridSize();
+        this.toast(`This screen can't show ${cols} columns — session fitted to ${now.cols}.`);
+        return;
+      }
+      // The human explicitly kept this device's grid: stay a follower even
+      // though the far end is cut off, but say so instead of hiding it.
+      this.warnGridDoesNotFit(cols);
+    } else {
+      // The human's pin no longer matters once the grid fits this screen again.
+      this.gridPinnedByUser = false;
     }
     const colsChanged = cols !== cur.cols;
     if (colsChanged) this.bufferTrusted = false;
@@ -2086,6 +2151,56 @@ class OtermApp {
     this.claimedGridSize = `${cols}x${rows}`;
     this.ws.send(encodeResize(cols, rows));
     this.sizeBadge.textContent = `${cols}×${rows}`;
+  }
+
+  /**
+   * Re-applies the "this screen must be able to show the whole grid" rule when
+   * the tab becomes visible again: a phone that was in the background comes back
+   * to a pane grid it cannot display, and should fit it to itself immediately
+   * instead of painting a clipped screen until the next session frame.
+   */
+  private reconcileGridWithScreen(): void {
+    if (!this.attachedSessionId || this.attachedSessionId !== this.activeSessionId) return;
+    if (this.gridPinnedByUser) return;
+    const paneCols = this.lastGridCols || this.view.gridSize().cols;
+    if (this.view.canDisplayGrid(paneCols)) return;
+    this.fitSessionToScreen();
+    const now = this.view.gridSize();
+    this.toast(`This screen can't show ${paneCols} columns — session fitted to ${now.cols}.`);
+  }
+
+  /**
+   * "I am the only viewer" must be confirmed before it is acted on.
+   *
+   * `SessionInfo.clients` travels in a broadcast that can be built *before* our
+   * own ATTACH increments the counter, so a device that just connected may see
+   * `clients = 1` while another device is in fact attached. Taking the grid on
+   * that frame is exactly how opening the phone used to reflow (tmux reflow is
+   * lossy) and wreck the desktop's layout and scroll position. `GET
+   * /api/sessions` is computed fresh on the server, so it is the only race-free
+   * answer to "am I alone?"; the fit is then idempotent (the server no-ops a
+   * RESIZE to the grid it already has).
+   */
+  private confirmSoleViewerThenFit(): void {
+    const sessionId = this.activeSessionId;
+    if (!sessionId || this.soleViewerProbe) return;
+    this.soleViewerProbe = (async () => {
+      try {
+        const resp = await fetch("./api/sessions", { cache: "no-store" });
+        if (!resp.ok) return;
+        const data = (await resp.json()) as { sessions?: SessionInfo[] };
+        const info = (data.sessions || []).find((s) => s.id === sessionId);
+        // Someone else is (or just became) attached: stay a follower. Their
+        // grid will arrive as a session frame; we never steal it here.
+        if (!info || (info.clients ?? 99) > 1) return;
+        if (this.activeSessionId !== sessionId || this.attachedSessionId !== sessionId) return;
+        this.fitSessionToScreen();
+      } catch {
+        // Network blip: keep following, the next session frame re-checks.
+      } finally {
+        this.soleViewerProbe = null;
+      }
+    })();
   }
 
   /**
@@ -2896,6 +3011,20 @@ class OtermApp {
    * bottom, so scroll state alone would hide the only affordance that
    * unwinds copy-mode.
    */
+  /**
+   * Says (once per geometry) that this screen physically cannot show all of the
+   * session's columns, and points at the one-tap fix. Silent clipping is what
+   * made this look like "the terminal eats characters".
+   */
+  private warnGridDoesNotFit(cols: number): void {
+    const key = `${cols}x${this.view.gridSize().cols}`;
+    if (this.gridWarnKey === key) return;
+    this.gridWarnKey = key;
+    this.sizeBadge.classList.add("claimable");
+    this.sizeBadge.title = `Session is ${cols} columns; this screen shows ${this.view.gridSize().cols}. Click to fit this screen.`;
+    this.toast(`Session is ${cols} columns wide — this screen shows ${this.view.gridSize().cols}. Tap the size badge to fit.`);
+  }
+
   private syncStickyPill(atBottom: boolean, linesAbove: number): void {
     const show = !atBottom || this.serverScrollEngaged;
     this.stickyPill.classList.toggle("hidden", !show);
