@@ -9,8 +9,9 @@ import {
   encodePing,
   encodeResize,
   type SessionInfo,
+  type BlockSyncPayload,
 } from "./protocol";
-import { OtermView } from "./terminal";
+import { OtermView, type TerminalCallbacks } from "./terminal";
 import { WarpBlocksView } from "./blocks_view";
 import { WarpInputBar } from "./input_bar";
 import {
@@ -86,6 +87,58 @@ interface PendingRename {
   lastError?: string;
 }
 
+/**
+ * Per-session UI state that lives outside the xterm buffer.
+ *
+ * The terminal itself (screen, scrollback, cursor, DEC modes, selection) is
+ * preserved by giving every session its own `OtermView`; this bundle carries
+ * the *view-model* that used to be global: who owns the grid, which render
+ * surface the session needs, where the user was reading, which shell context
+ * the server reported, and the session's own Block-Mode list.
+ */
+interface SessionUiState {
+  followingPane: boolean;
+  claimedGridSize: string;
+  lastSentSize: string;
+  bufferTrusted: boolean;
+  lastGridCols: number;
+  lastCtx: { cwd: string; branch: string; proc: string };
+  /** Raw absolute cwd for the tooltip (the bar shows the short form). */
+  ctxCwdTitle: string;
+  osc133Active: boolean;
+  ctxAltScreen: boolean;
+  ctxEchoEnabled: boolean;
+  ctxMouseActive: boolean;
+  ctxInCopyMode: boolean;
+  effectiveRenderMode: "blocks" | "raw";
+  serverScrollEngaged: boolean;
+  /** Lines above the bottom this session was left at. */
+  scrollBack: number;
+  /** Last Block-Mode snapshot, so switching repaints it without a blank frame. */
+  blockSync: BlockSyncPayload | null;
+}
+
+function defaultSessionUiState(): SessionUiState {
+  return {
+    followingPane: false,
+    claimedGridSize: "",
+    lastSentSize: "",
+    bufferTrusted: false,
+    lastGridCols: 0,
+    lastCtx: { cwd: "", branch: "", proc: "" },
+    ctxCwdTitle: "",
+    osc133Active: false,
+    ctxAltScreen: false,
+    ctxEchoEnabled: true,
+    ctxMouseActive: false,
+    ctxInCopyMode: false,
+    effectiveRenderMode: "raw",
+    serverScrollEngaged: false,
+    scrollBack: 0,
+    blockSync: null,
+  };
+}
+
 /** Mirrors the server normalization: no control chars, single spaces, 48 chars. */
 function normalizeSessionName(raw: string): string {
   const collapsed = raw
@@ -96,7 +149,35 @@ function normalizeSessionName(raw: string): string {
 }
 
 class OtermApp {
-  private view!: OtermView;
+  /**
+   * Session isolation model
+   * -----------------------
+   * Every session owns its own `OtermView` (one xterm each) mounted in its own
+   * `.term-host` inside `#terminal-mount`. Switching a tab only toggles which
+   * host is displayed — the hidden session keeps its buffer, scroll position,
+   * cursor, selection and DEC modes. Before this, one xterm was shared by all
+   * sessions, so every switch reset the parser and replayed a snapshot into it
+   * (lost reading position, lost TUI modes, reflow, flash).
+   *
+   * ```text
+   *  #terminal-mount
+   *    ├─ .term-host[data-session=A]      <- display:none while B is active
+   *    │    └─ .xterm (own buffer/modes/scroll)
+   *    └─ .term-host[data-session=B]  *   <- visible; owns the GPU renderer
+   * ```
+   *
+   * Per-session UI state that is *not* the xterm buffer (grid ownership,
+   * following-pane mode, derived render mode, cwd/fg process, copy-mode, block
+   * list, reading position) lives in `uiStates`, captured/restored on switch.
+   * The WebSocket still attaches one session at a time, so a switch sends
+   * ATTACH with the incoming view's own `lastAppliedSeq`: an up-to-date or short
+   * delta is appended to its existing buffer (no reset), and only a stale ring
+   * collapses to a full snapshot.
+   */
+  private views = new Map<string, { host: HTMLDivElement; view: OtermView }>();
+  private viewOrder: string[] = [];
+  private activeView: OtermView | null = null;
+  private uiStates = new Map<string, SessionUiState>();
   private warpBlocks!: WarpBlocksView;
   private warpInput!: WarpInputBar;
   private touchScroll: TouchScrollController | null = null;
@@ -246,6 +327,250 @@ class OtermApp {
   private searchBar = document.getElementById("search-bar")!;
   private searchInput = document.getElementById("search-input") as HTMLInputElement;
 
+  /**
+   * The visible session's terminal.
+   *
+   * Kept as a synchronous accessor so every existing call site reads "the
+   * terminal of the tab I am looking at" without knowing about the registry.
+   */
+  private get view(): OtermView {
+    if (this.activeView) return this.activeView;
+    return this.ensureView(this.activeSessionId ?? "");
+  }
+
+  private viewById(id: string | null | undefined): OtermView | undefined {
+    if (!id) return undefined;
+    return this.views.get(id)?.view;
+  }
+
+  /** Lazily creates the session's own xterm + DOM host. */
+  private ensureView(id: string): OtermView {
+    this.adoptProvisionalView(id);
+    const existing = this.views.get(id);
+    if (existing) {
+      this.activeView = existing.view;
+      this.touchViewOrder(id);
+      return existing.view;
+    }
+    const host = document.createElement("div");
+    host.className = "term-host";
+    host.dataset.session = id;
+    host.classList.toggle("hidden", id !== (this.activeSessionId ?? ""));
+    this.terminalMountEl.appendChild(host);
+    const view = new OtermView(host, this.createViewCallbacks(id));
+    this.views.set(id, { host, view });
+    this.activeView = view;
+    this.touchViewOrder(id);
+    this.trimViews();
+    return view;
+  }
+
+  /**
+   * The boot view is created before the session list names the real id. Adopt
+   * it instead of building (and painting) a second xterm for the first attach.
+   */
+  private adoptProvisionalView(id: string): void {
+    if (!id || this.views.has(id)) return;
+    const prov = this.views.get("");
+    if (!prov || prov.view.lastAppliedSeq !== 0n) return;
+    this.views.delete("");
+    this.viewOrder = this.viewOrder.map((k) => (k === "" ? id : k));
+    prov.host.dataset.session = id;
+    this.views.set(id, prov);
+  }
+
+  private touchViewOrder(id: string): void {
+    this.viewOrder = this.viewOrder.filter((k) => k !== id);
+    this.viewOrder.push(id);
+  }
+
+  /**
+   * Bounds how many screens stay resident. Tab flipping inside the window never
+   * rebuilds an xterm; an evicted session is rebuilt from the server's snapshot
+   * (or this device's cache on a reload) the next time it is shown, exactly
+   * like the boot path.
+   */
+  private trimViews(): void {
+    const maxLive = window.matchMedia("(pointer: coarse)").matches ? 4 : 8;
+    while (this.views.size > maxLive) {
+      const victim = this.viewOrder.find((k) => k !== this.activeSessionId && k !== "");
+      if (!victim) break;
+      const entry = this.views.get(victim);
+      if (entry) {
+        if (this.activeView === entry.view) this.activeView = null;
+        entry.view.dispose();
+        entry.host.remove();
+      }
+      this.views.delete(victim);
+      this.viewOrder = this.viewOrder.filter((k) => k !== victim);
+    }
+  }
+
+  /**
+   * Callbacks are bound to ONE session's view, so a callback that outlives a
+   * switch (an in-flight write, a resize observation firing while hidden, a
+   * late scroll event) can never touch the session that is now on screen.
+   */
+  private createViewCallbacks(sessionId: string): TerminalCallbacks {
+    const isActive = () => sessionId === this.activeSessionId;
+    return {
+      onInput: (data) => {
+        if (!isActive()) return;
+        this.sendInput(data);
+      },
+      onResize: (cols, rows) => {
+        if (!isActive()) return;
+        this.sizeBadge.textContent = `${cols}×${rows}`;
+        // Only the active, visible foreground tab may resize the session
+        // (prevents backgrounded tabs from fighting the active device).
+        if (
+          !this.activeSessionId ||
+          this.attachedSessionId !== this.activeSessionId ||
+          document.visibilityState !== "visible"
+        ) {
+          return;
+        }
+        const size = `${cols}x${rows}`;
+        if (size === this.lastSentSize) return;
+        this.lastSentSize = size;
+        this.claimedGridSize = size;
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(encodeResize(cols, rows));
+        }
+      },
+      onAck: (endSeq, byteCount) => {
+        this.lastSeqBySession.set(sessionId, endSeq);
+        // One attachment per socket: only the attached session may ACK.
+        if (this.attachedSessionId === sessionId) this.queueAck(endSeq, byteCount);
+      },
+      onOpenSearch: () => {
+        if (isActive()) this.openSearch();
+      },
+      onScrollStateChange: (state) => {
+        if (!isActive()) return;
+        this.syncStickyPill(state.atBottom, state.linesAbove);
+      },
+      transformStickyModifiers: (data) => this.mobile.transformInput(data),
+      onKeyDown: (ev) => (this.autocomplete ? this.autocomplete.handleKeyDown(ev) : true),
+      onRendered: () => {
+        if (!isActive()) return;
+        this.localEcho?.onTerminalRendered();
+        this.autocomplete?.onTerminalRendered();
+      },
+      onResyncNeeded: () => {
+        if (isActive()) this.scheduleGridResync();
+      },
+      onLayoutChanged: () => {
+        if (!isActive()) return;
+        this.localEcho?.invalidateMetrics();
+        this.autocomplete?.invalidateMetrics();
+      },
+      onCopyFeedback: (ok, label) => {
+        this.toast(ok ? label || "Copied" : "Copy failed");
+        if (!ok && this.effectiveRenderMode !== "blocks") {
+          // The async clipboard write was blocked (no transient activation,
+          // typical on mobile after a tmux OSC 52 drag-copy). Surface the
+          // Copy FAB so one tap re-copies the cached OSC 52 payload inside
+          // a real gesture; auto-hide when the 15s OSC 52 cache expires.
+          this.btnCopySelection.classList.remove("hidden");
+          if (this.copyFabTimer !== null) window.clearTimeout(this.copyFabTimer);
+          this.copyFabTimer = window.setTimeout(() => {
+            this.copyFabTimer = null;
+            const v = this.viewById(sessionId);
+            if (!v || !v.term.hasSelection()) this.btnCopySelection.classList.add("hidden");
+          }, 16000);
+        }
+      },
+      onSelectionChange: (hasSelection) => {
+        if (!isActive()) return;
+        this.btnCopySelection.classList.toggle(
+          "hidden",
+          !hasSelection || this.effectiveRenderMode === "blocks"
+        );
+      },
+      onMobileKeyboardChange: (open) => {
+        // The OS keyboard is a single global resource. Only the visible session
+        // may summon it, but hiding a session that owned it must always release
+        // the keyboard state (the textarea is gone with its host).
+        if (!open || isActive()) this.mobile.setKeyboardActive(open);
+      },
+    };
+  }
+
+  /**
+   * Saves the outgoing session's view-model so the incoming one can be
+   * restored byte-for-byte instead of re-derived from an empty terminal.
+   */
+  private captureSessionState(id: string): void {
+    if (!id) return;
+    let st = this.uiStates.get(id);
+    if (!st) {
+      st = defaultSessionUiState();
+      this.uiStates.set(id, st);
+    }
+    st.followingPane = this.followingPane;
+    st.claimedGridSize = this.claimedGridSize;
+    st.lastSentSize = this.lastSentSize;
+    st.bufferTrusted = this.bufferTrusted;
+    st.lastGridCols = this.lastGridCols;
+    st.lastCtx = { ...this.lastCtx };
+    st.ctxCwdTitle = this.ctxCwd.title;
+    st.osc133Active = this.osc133Active;
+    st.ctxAltScreen = this.ctxAltScreen;
+    st.ctxEchoEnabled = this.ctxEchoEnabled;
+    st.ctxMouseActive = this.ctxMouseActive;
+    st.ctxInCopyMode = this.ctxInCopyMode;
+    st.effectiveRenderMode = this.effectiveRenderMode;
+    st.serverScrollEngaged = this.serverScrollEngaged;
+    const v = this.viewById(id);
+    if (v) st.scrollBack = v.scrollBackLines();
+  }
+
+  /** Restores a session's view-model and the chrome that renders it. */
+  private applySessionState(id: string): void {
+    let st = this.uiStates.get(id);
+    if (!st) {
+      st = defaultSessionUiState();
+      this.uiStates.set(id, st);
+    }
+    this.followingPane = st.followingPane;
+    this.claimedGridSize = st.claimedGridSize;
+    this.lastSentSize = st.lastSentSize;
+    this.bufferTrusted = st.bufferTrusted;
+    this.lastGridCols = st.lastGridCols;
+    this.lastCtx = { ...st.lastCtx };
+    this.osc133Active = st.osc133Active;
+    this.ctxAltScreen = st.ctxAltScreen;
+    this.ctxEchoEnabled = st.ctxEchoEnabled;
+    this.ctxMouseActive = st.ctxMouseActive;
+    this.ctxInCopyMode = st.ctxInCopyMode;
+    this.effectiveRenderMode = st.effectiveRenderMode;
+    this.serverScrollEngaged = st.serverScrollEngaged;
+    this.view.setFollowingPane(st.followingPane);
+    this.sizeBadge.classList.toggle("claimable", st.followingPane);
+
+    // Chrome that mirrors the session's own shell context / mode.
+    this.ctxCwd.textContent = st.lastCtx.cwd || "~";
+    this.ctxCwd.title = st.ctxCwdTitle;
+    this.ctxBranch.textContent = st.lastCtx.branch ? `⎇ ${st.lastCtx.branch}` : "";
+    this.ctxBranch.classList.toggle("hidden", !st.lastCtx.branch);
+    this.ctxProc.textContent = `● ${st.lastCtx.proc || "shell"}`;
+    this.warpInput?.setContext(st.lastCtx.cwd, st.lastCtx.branch || undefined);
+    this.localEcho?.updateContext(st.ctxAltScreen, st.ctxEchoEnabled, st.lastCtx.proc);
+    this.autocomplete?.updateContext(
+      !st.ctxAltScreen && st.ctxEchoEnabled && isInteractiveShell(st.lastCtx.proc)
+    );
+    const g = this.view.gridSize();
+    this.sizeBadge.textContent = `${g.cols}×${g.rows}`;
+    const sb = this.view.scrollBackLines();
+    this.syncStickyPill(sb <= 1, sb);
+  }
+
+  /** Applies a theme to every live session screen (theme is device-global). */
+  private forEachView(fn: (v: OtermView) => void): void {
+    for (const entry of this.views.values()) fn(entry.view);
+  }
+
   public async start(): Promise<void> {
     this.mobile = initMobileSupport({
       onSendInput: (data) => {
@@ -278,6 +603,7 @@ class OtermApp {
       onViewportResize: () => this.view?.scheduleFit(),
       onFontAdjust: (delta) => {
         const size = this.view.adjustFontSize(delta);
+        this.forEachView((v) => v.setFontSize(size));
         this.toast(`Font: ${size}px`);
       },
       onInsertText: (text) => {
@@ -319,71 +645,10 @@ class OtermApp {
       },
     });
 
-    const mount = document.getElementById("terminal-mount")!;
-    this.view = new OtermView(mount, {
-      onInput: (data) => this.sendInput(data),
-      onResize: (cols, rows) => {
-        this.sizeBadge.textContent = `${cols}×${rows}`;
-        // Only the active, visible foreground tab may resize the session
-        // (prevents backgrounded tabs from fighting the active device).
-        if (
-          !this.activeSessionId ||
-          this.attachedSessionId !== this.activeSessionId ||
-          document.visibilityState !== "visible"
-        ) {
-          return;
-        }
-        const size = `${cols}x${rows}`;
-        if (size === this.lastSentSize) return;
-        this.lastSentSize = size;
-        this.claimedGridSize = size;
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(encodeResize(cols, rows));
-        }
-      },
-      onAck: (endSeq, byteCount) => {
-        if (this.activeSessionId) {
-          this.lastSeqBySession.set(this.activeSessionId, endSeq);
-        }
-        this.queueAck(endSeq, byteCount);
-      },
-      onOpenSearch: () => this.openSearch(),
-      onScrollStateChange: (state) => {
-        this.syncStickyPill(state.atBottom, state.linesAbove);
-      },
-      transformStickyModifiers: (data) => this.mobile.transformInput(data),
-      onKeyDown: (ev) => (this.autocomplete ? this.autocomplete.handleKeyDown(ev) : true),
-      onRendered: () => {
-        this.localEcho?.onTerminalRendered();
-        this.autocomplete?.onTerminalRendered();
-      },
-      onResyncNeeded: () => this.scheduleGridResync(),
-      onLayoutChanged: () => {
-        this.localEcho?.invalidateMetrics();
-        this.autocomplete?.invalidateMetrics();
-      },
-      onCopyFeedback: (ok, label) => {
-        this.toast(ok ? (label || "Copied") : "Copy failed");
-        if (!ok && this.effectiveRenderMode !== "blocks") {
-          // The async clipboard write was blocked (no transient activation,
-          // typical on mobile after a tmux OSC 52 drag-copy). Surface the
-          // Copy FAB so one tap re-copies the cached OSC 52 payload inside
-          // a real gesture; auto-hide when the 15s OSC 52 cache expires.
-          this.btnCopySelection.classList.remove("hidden");
-          if (this.copyFabTimer !== null) window.clearTimeout(this.copyFabTimer);
-          this.copyFabTimer = window.setTimeout(() => {
-            this.copyFabTimer = null;
-            if (!this.view.term.hasSelection()) this.btnCopySelection.classList.add("hidden");
-          }, 16000);
-        }
-      },
-      onSelectionChange: (hasSelection) => {
-        this.btnCopySelection.classList.toggle("hidden", !hasSelection || this.effectiveRenderMode === "blocks");
-      },
-      onMobileKeyboardChange: (open) => {
-        this.mobile.setKeyboardActive(open);
-      },
-    });
+    // One xterm per session (see the isolation model on `views`). The boot
+    // view is provisional until the session list names the real id; it is
+    // adopted by that session instead of being thrown away.
+    this.ensureView(this.activeSessionId ?? "");
 
     const terminalWrap = document.getElementById("terminal-wrap")!;
     this.warpBlocks = new WarpBlocksView(
@@ -481,7 +746,10 @@ class OtermApp {
       mouseMode: () =>
         this.effectiveRenderMode === "raw" && this.view.term.modes.mouseTrackingMode !== "none",
       cellSize: () => {
-        const screen = document.querySelector<HTMLElement>(".xterm-screen");
+        // The ACTIVE session's grid: hidden views keep their own xterm (and
+        // their own .xterm-screen), so a bare document.querySelector would
+        // measure whichever host happened to be first in the DOM.
+        const screen = this.view.screenElement();
         const term = this.view.term;
         if (!screen || !term.cols || !term.rows) return { width: 0, height: 0 };
         const r = screen.getBoundingClientRect();
@@ -611,9 +879,9 @@ class OtermApp {
     const themeSel = document.getElementById("theme-select") as HTMLSelectElement;
     const savedTheme = localStorage.getItem("oterm_theme") || "tokyo";
     themeSel.value = savedTheme;
-    this.view.setTheme(savedTheme);
+    this.forEachView((v) => v.setTheme(savedTheme));
     themeSel.addEventListener("change", () => {
-      this.view.setTheme(themeSel.value);
+      this.forEachView((v) => v.setTheme(themeSel.value));
       this.view.focus();
     });
 
@@ -630,6 +898,9 @@ class OtermApp {
       });
       btn.addEventListener("click", () => {
         const size = this.view.adjustFontSize(delta);
+        // Font size is a device preference: every resident session screen
+        // must follow, or switching tabs silently changes the text size.
+        this.forEachView((v) => v.setFontSize(size));
         if (window.matchMedia("(pointer: coarse)").matches) {
           this.toast(`Font: ${size}px`);
         } else {
@@ -1442,9 +1713,20 @@ class OtermApp {
     }
     this.reconcileSessions(incoming);
     if (!this.activeSessionId || !this.sessions.some((s) => s.id === this.activeSessionId)) {
-      const changed = this.activeSessionId !== (this.sessions[0]?.id ?? null);
-      this.activeSessionId = this.sessions[0]?.id ?? null;
-      if (changed) this.lastSentSize = "";
+      const next = this.sessions[0]?.id ?? null;
+      if (next && next !== this.activeSessionId) {
+        // The active tab vanished (killed elsewhere): switch the visible view
+        // too, not just the id — otherwise the screen keeps showing a session
+        // that no longer exists.
+        this.switchSession(next);
+      } else if (!next) {
+        const prev = this.views.get(this.activeSessionId ?? "");
+        if (prev) {
+          prev.host.classList.add("hidden");
+          prev.view.setRendererActive(false);
+        }
+        this.activeSessionId = null;
+      }
     }
     if (this.activeSessionId) {
       localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, this.activeSessionId);
@@ -1482,14 +1764,35 @@ class OtermApp {
     }
     this.lastSeqBySession.delete(id);
     this.sessionCache.delete(id);
+    this.uiStates.delete(id);
+    this.warpDraftBySession.delete(id);
     void dropSessionCache(this.cacheKey(id));
-    await this.refreshSessions();
-    this.lastSentSize = "";
-    if (this.activeSessionId) {
-      this.attachActiveSession(true);
+    // Drop the session's own xterm with it — a killed tab must not keep a
+    // resident screen (or its WebGL context) alive in the background.
+    const entry = this.views.get(id);
+    if (entry) {
+      if (this.activeView === entry.view) this.activeView = null;
+      entry.view.dispose();
+      entry.host.remove();
+      this.views.delete(id);
+      this.viewOrder = this.viewOrder.filter((k) => k !== id);
     }
+    if (this.activeSessionId === id) this.activeSessionId = null;
+    // refreshSessions() switches to the first remaining session (and attaches
+    // it) when the active one vanished; a background kill needs no re-attach.
+    await this.refreshSessions();
   }
 
+  /**
+   * Switches the visible session.
+   *
+   * The incoming session already owns an xterm holding exactly the state it was
+   * left in (buffer, scrollback, cursor, DEC modes, selection, reading
+   * position), so this is a display swap: hide one host, show the other, restore
+   * its view-model, then ATTACH with that view's own byte offset. Nothing is
+   * reset and nothing is repainted from a snapshot unless the server's ring no
+   * longer covers the gap.
+   */
   private switchSession(id: string): void {
     if (this.activeSessionId === id) {
       this.closeSessionSheet();
@@ -1499,46 +1802,61 @@ class OtermApp {
       return;
     }
     this.flushInput();
-    // Save outgoing tab's Warp input draft and screen cache before switching.
-    if (this.activeSessionId) {
-      this.warpDraftBySession.set(this.activeSessionId, this.warpInput.getDraft());
+    // Persist the outgoing session's draft, screen cache and view-model.
+    const outgoing = this.activeSessionId;
+    if (outgoing) {
+      this.warpDraftBySession.set(outgoing, this.warpInput.getDraft());
+      this.captureSessionState(outgoing);
+      this.persistSessionCache(outgoing);
+      const prev = this.views.get(outgoing);
+      if (prev) {
+        // A hidden view cannot keep the soft keyboard: release it explicitly
+        // instead of relying on the browser blurring a display:none textarea.
+        if (prev.view.isMobileKeyboardOpen()) prev.view.closeMobileKeyboard();
+        prev.host.classList.add("hidden");
+        prev.view.setRendererActive(false);
+      }
     }
-    this.attachedSessionId = null;
-    this.followingPane = false;
-    this.bufferTrusted = false;
-    this.captureSessionCache(this.activeSessionId);
-    this.persistSessionCache(this.activeSessionId);
 
     this.activeSessionId = id;
     localStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, id);
-    this.lastCtx = { cwd: "", branch: "", proc: "" };
-    this.ctxInCopyMode = false;
+    const view = this.ensureView(id);
+    this.views.get(id)!.host.classList.remove("hidden");
+    view.setRendererActive(true);
+
+    this.applySessionState(id);
+    const st = this.uiStates.get(id);
+    // Block Mode content belongs to the session: repaint its own list instead
+    // of leaving the previous tab's commands on screen.
+    if (st?.blockSync) {
+      this.warpBlocks.applySync(st.blockSync);
+    } else if (!this.osc133Active) {
+      this.warpBlocks.reset();
+    }
     this.warpInput.setDraft(this.warpDraftBySession.get(id) ?? "", false);
-    this.localEcho?.clear();
-    this.autocomplete?.clear();
+    // The overlay controllers measure pixels against one xterm: follow it.
+    this.localEcho.setTerm(view.term);
+    this.autocomplete.setTerm(view.term);
+    this.btnCopySelection.classList.toggle(
+      "hidden",
+      !view.term.hasSelection() || this.effectiveRenderMode === "blocks"
+    );
+
+    this.attachedSessionId = null;
     this.resetPendingAck();
     this.pendingInputs = [];
     this.pendingInputBytes = 0;
-    // Grid may differ on the new session; force a fresh size negotiation.
-    this.lastSentSize = "";
-    this.claimedGridSize = "";
+    this.updateRenderMode(true);
+    view.refreshScreen();
     this.renderSessions();
     this.closeSessionSheet();
-    // One xterm view is shared by all sessions: either paint this device's cached
-    // screen and ask only for the missing bytes, or clear the outgoing screen and
-    // request an authoritative full snapshot so tabs never bleed into each other.
-    const cached = this.sessionCache.get(id);
-    const grid = this.view.gridSize();
-    if (cached && cached.cols === grid.cols && cached.rows === grid.rows) {
-      this.view.restoreSnapshot(cached.data, cached.scrollBack ?? 0, cached.seq);
-      this.lastSeqBySession.set(id, cached.seq);
-      this.attachActiveSession(false);
-    } else {
-      this.view.resetForSession(0n);
-      this.attachActiveSession(true);
-    }
+
+    // Attach with THIS view's offset: an idle session costs one UpToDate frame,
+    // a short gap is appended to the existing buffer without a reset.
+    this.attachActiveSession(false);
+    view.restoreScrollBack(st?.scrollBack ?? 0);
     if (this.effectiveRenderMode === "raw") {
-      this.view.focus();
+      view.focus();
     }
   }
 
@@ -2205,6 +2523,15 @@ class OtermApp {
           if (frame.payload.session_id !== this.activeSessionId) break;
           this.osc133Active = frame.payload.osc133_active;
           this.warpBlocks?.applySync(frame.payload);
+          // Keep the session's own block list so switching back is instant and
+          // never shows the other tab's commands.
+          if (this.activeSessionId) {
+            const st = this.uiStates.get(this.activeSessionId) ?? defaultSessionUiState();
+            st.blockSync = frame.payload;
+            st.osc133Active = frame.payload.osc133_active;
+            st.effectiveRenderMode = this.effectiveRenderMode;
+            this.uiStates.set(this.activeSessionId, st);
+          }
           this.warpInput?.setContext(frame.payload.cwd, this.lastCtx.branch || undefined);
           this.updateRenderMode();
           break;
@@ -2402,9 +2729,13 @@ class OtermApp {
    */
   private scheduleGridResync(): void {
     if (this.resyncTimer !== null) return;
+    // Pin the session: a resync requested for a session that the user is
+    // switching away from must not replace the incoming session's screen.
+    const sessionId = this.activeSessionId;
     this.resyncTimer = window.setTimeout(() => {
       this.resyncTimer = null;
-      if (!this.authenticated || this.attachedSessionId !== this.activeSessionId) return;
+      if (!this.authenticated || this.activeSessionId !== sessionId) return;
+      if (this.attachedSessionId !== this.activeSessionId) return;
       const g = this.view.gridSize();
       this.attachGrid(g.cols, g.rows, 0n);
     }, 140);
@@ -2425,20 +2756,16 @@ class OtermApp {
     // `slice_from` answers a full snapshot for any offset ahead of its own end_seq.
     // No client-side epoch heuristic is needed (and a stale `sessions[].end_seq`
     // made that heuristic false-positive on busy sessions).
+    //
+    // Session isolation: the incoming view is authoritative about what it has
+    // already parsed, so the resume offset comes from the view itself rather
+    // than from a bookkeeping map. Per-session context/render state is NOT
+    // reset here — it was restored from `uiStates` by the switch and a
+    // reconnect must not flip a live TUI session's surface.
     this.attachedSessionId = null;
-    this.followingPane = false;
-    this.sizeBadge.classList.remove("claimable");
-    this.osc133Active = false;
-    this.ctxAltScreen = false;
-    this.ctxEchoEnabled = true;
-    this.ctxInCopyMode = false;
-    this.warpBlocks?.reset();
-    this.updateRenderMode();
-    this.view.setFollowingPane(false);
+    this.view.setFollowingPane(this.followingPane);
     const { cols, rows } = this.view.fitNow();
-    const lastSeq = forceFullSnapshot
-      ? 0n
-      : (this.lastSeqBySession.get(this.activeSessionId) ?? 0n);
+    const lastSeq = forceFullSnapshot ? 0n : this.view.lastAppliedSeq;
     this.ws.send(encodeAttach(this.activeSessionId, lastSeq, cols, rows));
   }
 
@@ -2480,7 +2807,7 @@ class OtermApp {
     this.setUserRenderMode(this.userRenderMode === "blocks" ? "raw" : "blocks", true);
   }
 
-  private updateRenderMode(): void {
+  private updateRenderMode(force = false): void {
     const wantBlocks =
       this.userRenderMode === "blocks" &&
       this.osc133Active &&
@@ -2503,8 +2830,10 @@ class OtermApp {
 
     const ctxChanged = this.contextBarEl.classList.contains("hidden") !== hideCtxBar;
     const btnChanged = this.btnRenderMode.textContent !== nextBtnText;
-    // Short-circuit when nothing changed to avoid redundant DOM mutations
-    if (!changed && !ctxChanged && !btnChanged) {
+    // Short-circuit when nothing changed to avoid redundant DOM mutations.
+    // `force` is the session switch: the state was restored, but the DOM still
+    // shows the surface of the session that was just hidden.
+    if (!force && !changed && !ctxChanged && !btnChanged) {
       return;
     }
 

@@ -33,7 +33,7 @@ const KIND_BADGE: Record<CompletionItem["kind"], { label: string; cls: string }>
 };
 
 export class AutocompleteController {
-  private readonly term: Terminal;
+  private term: Terminal;
   private readonly wrap: HTMLElement;
   private readonly ghostEl: HTMLElement;
   private readonly popupEl: HTMLElement;
@@ -56,6 +56,18 @@ export class AutocompleteController {
 
   public setLocalCompleter(lc: LocalCompleter): void {
     this.localCompleter = lc;
+  }
+
+  /**
+   * Session switching: ghost text/popup pixels are measured against one xterm,
+   * so the controller follows the visible session's terminal and drops the
+   * outgoing session's pending query state.
+   */
+  public setTerm(term: Terminal): void {
+    if (this.term === term) return;
+    this.clear();
+    this.metrics = null;
+    this.term = term;
   }
 
   constructor(
@@ -604,7 +616,10 @@ export class AutocompleteController {
   } | null {
     let m = this.metrics;
     if (!m || m.cols !== this.term.cols || m.rows !== this.term.rows) {
-      const screen = this.wrap.querySelector<HTMLElement>(".xterm-screen");
+      // Scope to THIS session's xterm (see LocalEchoOverlay.getMetrics): the
+      // wrap holds one host per session and a wrap-level query can hit a
+      // hidden screen with a zero-sized rect.
+      const screen = this.term.element?.querySelector<HTMLElement>(".xterm-screen") ?? null;
       if (!screen || this.term.cols <= 0 || this.term.rows <= 0) return null;
 
       const wrapRect = this.wrap.getBoundingClientRect();

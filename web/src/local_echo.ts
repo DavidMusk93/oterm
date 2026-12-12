@@ -98,7 +98,7 @@ type Mode = "off" | "shell" | "tui";
  * the prediction would only show a double paint (RTT < 60 ms).
  */
 export class LocalEchoOverlay {
-  private readonly term: Terminal;
+  private term: Terminal;
   private readonly wrap: HTMLElement;
   private readonly el: HTMLElement;
 
@@ -117,6 +117,18 @@ export class LocalEchoOverlay {
     this.term = term;
     this.wrap = wrap;
     this.el = el;
+  }
+
+  /**
+   * Session switching: the overlay is one DOM layer shared by every session's
+   * xterm, so it must follow the visible one. Prediction state belongs to the
+   * session that is being hidden and is dropped rather than replayed.
+   */
+  public setTerm(term: Terminal): void {
+    if (this.term === term) return;
+    this.clear();
+    this.metrics = null;
+    this.term = term;
   }
 
   public updateRtt(rttMs: number): void {
@@ -326,7 +338,10 @@ export class LocalEchoOverlay {
     ) {
       return this.metrics;
     }
-    const screen = this.wrap.querySelector<HTMLElement>(".xterm-screen");
+    // Scope to THIS session's xterm: every session owns its own `.xterm-screen`
+    // inside the shared terminal-wrap, so a wrap-level query would measure the
+    // first (possibly hidden) session's grid.
+    const screen = this.term.element?.querySelector<HTMLElement>(".xterm-screen") ?? null;
     if (!screen || this.term.cols <= 0 || this.term.rows <= 0) return null;
 
     const wrapRect = this.wrap.getBoundingClientRect();

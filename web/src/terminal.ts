@@ -208,6 +208,11 @@ export class OtermView {
   private webglRecoveryTimer: number | null = null;
   private readonly container: HTMLElement;
   private readonly callbacks: TerminalCallbacks;
+  /// Session isolation: every session owns its own xterm instance. Only the
+  /// visible one may hold the GPU renderer (browsers cap WebGL contexts), so
+  /// the hidden views fall back to the DOM renderer until they are shown.
+  private rendererActive: boolean;
+  private readonly webglDesired: boolean;
   private resizeTimer: number | null = null;
   private resizeObserver: ResizeObserver;
   private lastAtBottom: boolean | null = null;
@@ -257,9 +262,11 @@ export class OtermView {
   private lastOsc52AtMs = 0;
   private helperTextarea: HTMLTextAreaElement | null = null;
 
-  constructor(container: HTMLElement, callbacks: TerminalCallbacks) {
+  constructor(container: HTMLElement, callbacks: TerminalCallbacks, opts?: { webgl?: boolean }) {
     this.container = container;
     this.callbacks = callbacks;
+    this.webglDesired = opts?.webgl !== false;
+    this.rendererActive = true;
 
     this.defaultFontSize = this.coarsePointer ? 16 : 14;
     this.fontStorageKey = this.coarsePointer ? "oterm_font_size_mobile" : "oterm_font_size";
@@ -307,7 +314,7 @@ export class OtermView {
     this.installOsc52Handler();
 
     this.term.open(container);
-    if (wantsWebgl()) {
+    if (this.webglDesired && wantsWebgl()) {
       this.enableWebGL();
     }
     this.hardenHelperTextarea();
@@ -337,7 +344,7 @@ export class OtermView {
   }
 
   private enableWebGL(): void {
-    if (this.webglAddon) return;
+    if (this.webglAddon || !this.webglDesired || !this.rendererActive) return;
     try {
       const webgl = new WebglAddon();
       webgl.onContextLoss(() => {
@@ -379,9 +386,76 @@ export class OtermView {
   /** Re-acquire the GPU renderer when coming back from backgrounding. */
   public handleVisibility(visible: boolean): void {
     if (!visible) return;
-    if (!this.webglAddon && this.webglLosses < 2 && wantsWebgl()) {
+    if (!this.webglAddon && this.webglLosses < 2 && this.rendererActive && this.webglDesired && wantsWebgl()) {
       this.enableWebGL();
     }
+  }
+
+  /**
+   * Session switching hook: only the visible session owns the GPU renderer.
+   * A hidden view keeps its buffer, scroll position and terminal modes; it
+   * merely drops the WebGL context so N sessions cannot exhaust the browser's
+   * context limit. Showing it again re-attaches the renderer and repaints.
+   */
+  public setRendererActive(active: boolean): void {
+    if (this.rendererActive === active) return;
+    this.rendererActive = active;
+    if (!active) {
+      if (this.webglRecoveryTimer !== null) {
+        window.clearTimeout(this.webglRecoveryTimer);
+        this.webglRecoveryTimer = null;
+      }
+      try {
+        this.webglAddon?.dispose();
+      } catch {
+        // ignore
+      }
+      this.webglAddon = null;
+      return;
+    }
+    if (this.webglDesired && wantsWebgl()) this.enableWebGL();
+    this.refreshScreen();
+  }
+
+  /** Repaint the whole viewport (after being display:none or un-hidden). */
+  public refreshScreen(): void {
+    try {
+      this.term.refresh(0, Math.max(0, this.term.rows - 1));
+    } catch {
+      // ignore
+    }
+    this.emitScrollState();
+  }
+
+  /** The `.xterm-screen` element of THIS session (never another one's). */
+  public screenElement(): HTMLElement | null {
+    return this.container.querySelector<HTMLElement>(".xterm-screen");
+  }
+
+  /**
+   * Restores a stored reading position (lines above the bottom) after the view
+   * is shown. Deferred two frames because un-hiding re-lays the viewport, and
+   * recomputed at paint time so output that arrived in between is accounted for.
+   * Also stashed for the next fullReset snapshot: an evicted session is rebuilt
+   * from scratch, so the position must survive the repaint that paints it.
+   */
+  public restoreScrollBack(lines: number): void {
+    if (lines <= 0) return;
+    // Consumed by the next fullReset snapshot (evicted session rebuild).
+    this.stashedScrollBack = lines;
+    const epoch = this.sessionEpoch;
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        if (epoch !== this.sessionEpoch) return;
+        const buf = this.term.buffer.active;
+        if (buf.baseY <= 0) return;
+        try {
+          this.term.scrollToLine(Math.max(0, buf.baseY - lines));
+        } catch {
+          // ignore
+        }
+      })
+    );
   }
 
   private hardenHelperTextarea(): void {
