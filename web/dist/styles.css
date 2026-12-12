@@ -507,6 +507,18 @@ html, body {
   overflow: hidden;
 }
 
+/* One xterm per session, stacked inside the mount: switching tabs is a
+   display toggle, so a hidden session keeps its buffer, scroll position,
+   cursor and terminal modes exactly as it was left. */
+#terminal-mount .term-host {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+#terminal-mount .term-host.hidden {
+  display: none;
+}
+
 /* Prevent mobile Safari/Chrome from zooming or panning when focusing xterm's hidden textarea */
 #terminal-mount .xterm {
   width: 100%;
