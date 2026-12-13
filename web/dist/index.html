@@ -9,9 +9,9 @@
   <link rel="stylesheet" href="./xterm.css" />
   <!-- Preload the default terminal face: a font that arrives after xterm opened
        would leave the grid measured against the fallback. -->
-  <link rel="preload" as="font" type="font/woff2" href="./fonts/maple-0.woff2" crossorigin />
-  <link rel="preload" as="font" type="font/woff2" href="./fonts/maple-1.woff2" crossorigin />
-  <link rel="stylesheet" href="./styles.css?v=28" />
+  <link rel="preload" as="font" type="font/woff2" href="./fonts/jb-0.woff2" crossorigin />
+  <link rel="preload" as="font" type="font/woff2" href="./fonts/jb-1.woff2" crossorigin />
+  <link rel="stylesheet" href="./styles.css?v=29" />
 </head>
 <body>
   <div id="app">
@@ -39,8 +39,8 @@
         <button id="btn-font-dec" class="icon-btn" data-topbar-id="tb_font_dec" title="Decrease font (Ctrl+-)">A-</button>
         <button id="btn-font-inc" class="icon-btn" data-topbar-id="tb_font_inc" title="Increase font (Ctrl++)">A+</button>
         <select id="font-select" class="theme-select hide-sm" title="Terminal font">
-          <option value="maple">Maple Mono</option>
           <option value="jb">JetBrains Mono</option>
+          <option value="maple">Maple Mono</option>
           <option value="system">System mono</option>
         </select>
         <select id="theme-select" class="theme-select hide-sm" title="Terminal theme">
@@ -299,6 +299,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=43"></script>
+  <script type="module" src="./app.js?v=44"></script>
 </body>
 </html>

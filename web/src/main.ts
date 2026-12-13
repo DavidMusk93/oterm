@@ -381,7 +381,9 @@ class OtermApp {
    */
   private async loadTerminalFont(): Promise<void> {
     const fam = fontById(this.fontId);
-    applyFontId(fam.id);
+    // No persistence here: loading the default must not look like a choice
+    // (that is what pinned the previous default in `oterm_font`).
+    document.documentElement.dataset.font = fam.id;
     // The stack must be in place before the first xterm measures its cell.
     setDefaultFontFamily(fam.stack);
     await loadFontFamily(fam);

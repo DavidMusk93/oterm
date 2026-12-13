@@ -22,16 +22,16 @@ export interface FontFamily {
 
 export const FAMILIES: FontFamily[] = [
   {
-    id: "maple",
-    label: "Maple Mono",
-    stack: '"oterm mono maple", ui-monospace, SFMono-Regular, Menlo, monospace',
-    webfont: "oterm mono maple",
-  },
-  {
     id: "jb",
     label: "JetBrains Mono",
     stack: '"oterm mono jb", ui-monospace, SFMono-Regular, Menlo, monospace',
     webfont: "oterm mono jb",
+  },
+  {
+    id: "maple",
+    label: "Maple Mono",
+    stack: '"oterm mono maple", ui-monospace, SFMono-Regular, Menlo, monospace',
+    webfont: "oterm mono maple",
   },
   {
     id: "system",
@@ -41,8 +41,11 @@ export const FAMILIES: FontFamily[] = [
   },
 ];
 
-export const DEFAULT_FONT_ID = "maple";
-const STORAGE_KEY = "oterm_font";
+export const DEFAULT_FONT_ID = "jb";
+// v2 on purpose: every earlier build wrote its own default into `oterm_font`
+// on startup, so that value is not a user choice and must not pin anyone to the
+// old family. Only explicit picks are stored from here on.
+const STORAGE_KEY = "oterm_font_v2";
 
 export function storedFontId(): string {
   try {

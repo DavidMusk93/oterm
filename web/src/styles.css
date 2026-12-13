@@ -44,7 +44,7 @@ html, body {
   /* Terminal grid font: every glyph advances exactly as many cells as the
      terminal reserves for it (see web/fonts/build-font.py). Swappable at
      runtime; every family shares the 0.6 em cell. */
-  --mono-terminal: "oterm mono maple", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --mono-terminal: "oterm mono jb", ui-monospace, SFMono-Regular, Menlo, monospace;
   -webkit-font-smoothing: antialiased;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
@@ -2546,8 +2546,8 @@ html, body {
 
 /* Font choice (persisted, applied to the terminal and the whole UI). Both
    webfont families sit on the same 0.6 em cell, so switching never reflows. */
-:root[data-font="jb"] {
-  --mono-terminal: "oterm mono jb", ui-monospace, SFMono-Regular, Menlo, monospace;
+:root[data-font="maple"] {
+  --mono-terminal: "oterm mono maple", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 :root[data-font="system"] {
   --mono-terminal: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;

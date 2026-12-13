@@ -13,7 +13,7 @@ import { copyTextToClipboard } from "./clipboard";
  * views are switched with `OtermView.setFontFamily`.
  */
 let defaultFontFamily =
-  '"oterm mono maple", "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, monospace';
+  '"oterm mono jb", "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, monospace';
 
 export function setDefaultFontFamily(stack: string): void {
   defaultFontFamily = stack;
