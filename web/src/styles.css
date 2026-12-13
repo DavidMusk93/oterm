@@ -1090,6 +1090,14 @@ html, body {
     border: 1px solid var(--accent);
     color: var(--accent);
   }
+  /* This screen cannot show all of the session's columns (even at the smallest
+     legible font): amber, and always visible on phones, because the badge is
+     the one deliberate tap that fits the session to this screen. */
+  .badge.grid-clipped {
+    border: 1px solid var(--amber) !important;
+    color: var(--amber) !important;
+  }
+  #size-badge.grid-clipped { display: inline-flex !important; align-items: center; }
   /* Logo is decoration; the status dot alone carries the state and the
      reclaimed ~24px lets the session pill keep a readable name. */
   .brand-logo { display: none; }

@@ -165,12 +165,15 @@ export function wantsWebgl(): boolean {
 
 const GL_DISABLED_KEY = "oterm_gl_disabled";
 /**
- * Legibility floor for a font that has to be reduced to keep a wide adopted pane
- * grid fully on screen. A grid that needs a smaller font than this is not worth
- * shrinking for (10 px text is worse than a narrower grid), so the client claims
- * the grid instead of adopting it — see OtermApp.onSessionInfo.
+ * Smallest font a followed pane grid may be reduced to so that the WHOLE grid
+ * stays on screen. Nothing resizes the session for it — the alternative would be
+ * clipping (losing the right-hand columns) or blank space (following a narrower
+ * grid than the window), and text that is too small is still better than either.
+ * Only a grid that cannot be shown even at this size is reported to the human.
  */
-const ADOPT_MIN_FONT = 12;
+const ADOPT_MIN_FONT = 8;
+/** Same ceiling as the font-size control (`setFontSize` clamps at 24). */
+const FONT_SIZE_MAX = 24;
 
 export interface TerminalCallbacks {
   onInput: (data: string) => void;
@@ -954,24 +957,34 @@ export class OtermView {
   }
 
   /**
-   * Shrinks (never grows) the font until `cols` columns fit the container, with
-   * `ADOPT_MIN_FONT` as the hard floor. Called while adopting someone else's
-   * grid and right after a device-wide font change while following.
+   * Zooms the font so `cols` x `rows` exactly fills this container.
+   *
+   * While the grid belongs to another viewer it can be narrower than this window
+   * (blank space on the right) or wider (clipped columns). Clipping loses text;
+   * blank space wastes the screen. The one operation that fixes both without
+   * touching the session — and therefore without reflowing anyone else's tmux
+   * pane — is changing this device's font: shrink until the whole grid fits,
+   * grow until it fills. Nothing outside [floor, 24 px] is allowed, so a grid
+   * that would need unreadable text is reported instead of silently mangled.
    */
   public fitFontToGrid(cols: number): void {
     const rect = this.container.getBoundingClientRect();
-    const perPx = this.cellWidthPerPx();
+    const cell = this.cellCssSize();
+    if (!cell || rect.width <= 0 || rect.height <= 0) return;
+    const rows = Math.max(1, this.term.rows);
+    const current = this.term.options.fontSize || this.preferredFontSize;
+    // Cell size tracks the font size linearly for one stack; measure once.
+    const widthPerPx = cell.width / Math.max(1, current);
+    const heightPerPx = cell.height / Math.max(1, current);
+    const byWidth = rect.width / (widthPerPx * Math.max(2, cols));
+    const byHeight = rect.height / (heightPerPx * rows);
     const floor = this.adoptFloorFont();
-    let size = this.term.options.fontSize || this.preferredFontSize;
-    if (perPx && rect.width > 0) {
-      // Largest font whose cells still fit `cols` across the container.
-      const fits = Math.floor(rect.width / (perPx * cols));
-      size = Math.max(floor, Math.min(this.preferredFontSize, fits));
-      if (size !== this.term.options.fontSize) this.term.options.fontSize = size;
-    }
-    this.adoptedFontSize = size < this.preferredFontSize ? size : 0;
-    // Exact check once xterm has re-measured for the new size: the analytic
-    // estimate is linear, the real cell width can round up. Only ever shrinks.
+    const size = Math.max(floor, Math.min(FONT_SIZE_MAX, Math.floor(Math.min(byWidth, byHeight))));
+    if (size !== this.term.options.fontSize) this.term.options.fontSize = size;
+    this.adoptedFontSize = size !== this.preferredFontSize ? size : 0;
+
+    // Exact check once xterm has re-measured: the analytic fit is linear, the
+    // real cell can round up. Only ever shrinks, and never past the floor.
     const epoch = this.sessionEpoch;
     requestAnimationFrame(() => {
       if (epoch !== this.sessionEpoch) return;
@@ -980,14 +993,14 @@ export class OtermView {
       let s2 = this.term.options.fontSize || this.preferredFontSize;
       let guard = 0;
       while (s2 > floor && guard < 40) {
-        const cell = this.cellCssSize();
-        if (!cell) break;
-        if (this.term.cols * cell.width <= box.width + 0.5) break;
+        const c = this.cellCssSize();
+        if (!c) break;
+        if (this.term.cols * c.width <= box.width + 0.5) break;
         s2 -= 1;
         this.term.options.fontSize = s2;
         guard += 1;
       }
-      if (guard > 0) this.adoptedFontSize = s2 < this.preferredFontSize ? s2 : 0;
+      if (guard > 0) this.adoptedFontSize = s2 !== this.preferredFontSize ? s2 : 0;
     });
   }
 
@@ -1026,7 +1039,15 @@ export class OtermView {
     if (rect.width < 24 || rect.height < 24) {
       return { cols: this.term.cols, rows: this.term.rows };
     }
-    if (this.adoptingGrid || this.followingGrid) {
+    if (this.adoptingGrid) {
+      return { cols: this.term.cols, rows: this.term.rows };
+    }
+    if (this.followingGrid) {
+      // The grid belongs to another viewer: never negotiate it locally, but the
+      // font must keep ALL of it visible whenever this window changes size.
+      // Returning early here (the old behaviour) left a window that was made
+      // narrower showing its left part only — every line silently lost its tail.
+      this.fitFontToGrid(this.term.cols);
       return { cols: this.term.cols, rows: this.term.rows };
     }
     if (this.term.options.fontSize !== this.preferredFontSize) {
