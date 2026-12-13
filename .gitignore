@@ -5,3 +5,4 @@
 .DS_Store
 .tmp/
 web/fonts/__pycache__/
+web/fonts/.src/
