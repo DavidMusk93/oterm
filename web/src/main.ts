@@ -355,6 +355,31 @@ class OtermApp {
     return this.ensureView(this.activeSessionId ?? "");
   }
 
+  /**
+   * Waits for the terminal webfont (Regular + Bold) and re-fits every live view
+   * once it is loaded. `font-display: swap` means the UI is usable before the
+   * font arrives, but the terminal grid would be measured against the fallback,
+   * so the load must be awaited rather than raced.
+   */
+  private async loadTerminalFont(): Promise<void> {
+    const fonts = (document as Document & { fonts?: FontFaceSet }).fonts;
+    if (!fonts) return;
+    const FAMILY = '"oterm mono cjk"';
+    try {
+      await Promise.all([
+        fonts.load(`400 16px ${FAMILY}`),
+        fonts.load(`700 16px ${FAMILY}`),
+      ]);
+    } catch {
+      // Font unavailable: the stack falls back to the system monospace.
+    }
+    // A late face (cache miss) must not leave the grid drawn with the wrong cell
+    // width: once the font set settles, re-measure and re-fit every session view.
+    void fonts.ready.then(() => {
+      this.forEachView((v) => v.handleFontsChanged());
+    });
+  }
+
   private viewById(id: string | null | undefined): OtermView | undefined {
     if (!id) return undefined;
     return this.views.get(id)?.view;
@@ -663,6 +688,11 @@ class OtermApp {
       },
     });
 
+    // The terminal font must be in place BEFORE the first xterm measures its
+    // cell: a font swap after `term.open()` leaves the grid drawn with the
+    // fallback's cell width (glyphs then overflow their cells and the right-hand
+    // column is clipped).
+    await this.loadTerminalFont();
     // One xterm per session (see the isolation model on `views`). The boot
     // view is provisional until the session list names the real id; it is
     // adopted by that session instead of being thrown away.

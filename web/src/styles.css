@@ -1,3 +1,70 @@
+/* oterm's terminal font: Sarasa Mono SC, with every glyph whose advance
+   disagreed with the terminal's cell count horizontally rescaled, then subset to
+   ASCII/Latin-1/punctuation/arrows/box/blocks/shapes/braille/CJK punctuation/
+   kana/fullwidth/GB2312. Built by web/fonts/build-font.py; loaded lazily (only
+   when the terminal actually renders). */
+@font-face {
+  font-family: "oterm mono cjk";
+  src: url("./fonts/oterm-mono-cjk.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+2190-21FF, U+2460-24FF,
+    U+2500-259F, U+25A0-27BF, U+2800-28FF, U+3000-303F, U+3040-30FF, U+4E00-9FFF,
+    U+FF00-FFEF;
+}
+@font-face {
+  font-family: "oterm mono cjk";
+  src: url("./fonts/oterm-mono-cjk-bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+2190-21FF, U+2460-24FF,
+    U+2500-259F, U+25A0-27BF, U+2800-28FF, U+3000-303F, U+3040-30FF, U+4E00-9FFF,
+    U+FF00-FFEF;
+}
+
+/* Same-metric completion: codepoints the CJK font does not carry, taken from
+   DejaVu Sans Mono and rescaled to the same 0.5 em cell. Declared under the same
+   family so the browser only reaches for it when the first face has no glyph. */
+@font-face {
+  font-family: "oterm mono cjk";
+  src: url("./fonts/oterm-mono-fallback.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+00A0-00FF, U+2190-21FF, U+2460-24FF, U+2500-259F, U+25A0-27BF,
+    U+2800-28FF, U+3000-303F;
+}
+@font-face {
+  font-family: "oterm mono cjk";
+  src: url("./fonts/oterm-mono-fallback-bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+00A0-00FF, U+2190-21FF, U+2460-24FF, U+2500-259F, U+25A0-27BF,
+    U+2800-28FF, U+3000-303F;
+}
+
+/* Last resort: symbols neither face carries (⚞ ⚢ …), squeezed from a
+   proportional source to exactly one cell so they cannot overrun the grid. */
+@font-face {
+  font-family: "oterm mono cjk";
+  src: url("./fonts/oterm-mono-symbols.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+25A0-27BF;
+}
+@font-face {
+  font-family: "oterm mono cjk";
+  src: url("./fonts/oterm-mono-symbols-bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+25A0-27BF;
+}
+
 :root {
   --bg: #0f111a;
   --term-bg: #131620;
@@ -39,6 +106,10 @@ html, body {
   background: var(--term-bg);
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  /* Terminal grid font: Latin = 1 cell, CJK = 2 cells, exactly (see
+     web/fonts/build-font.py). Everything monospace in the UI uses it so nothing
+     renders wider than the cells the terminal reserves. */
+  --mono-terminal: "oterm mono cjk", ui-monospace, SFMono-Regular, Menlo, monospace;
   -webkit-font-smoothing: antialiased;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
@@ -121,7 +192,7 @@ html, body {
 
 /* Backend identity chip: distinguishes sg_d / d2 / … instances at a glance */
 .backend-chip {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 10.5px;
   line-height: 1;
   padding: 3px 7px;
@@ -137,7 +208,7 @@ html, body {
 }
 
 .badge {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 11px;
   color: var(--muted);
   background: var(--surface);
@@ -181,7 +252,7 @@ html, body {
   white-space: nowrap;
 }
 .session-pill-count {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 10.5px;
   line-height: 1;
   padding: 2px 5px;
@@ -240,7 +311,7 @@ html, body {
 }
 .sheet-title { font-size: 14px; font-weight: 600; }
 .sheet-count {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 11px;
   color: var(--accent);
   background: rgba(122, 162, 247, 0.16);
@@ -248,7 +319,7 @@ html, body {
   padding: 2px 7px;
 }
 .sheet-backend {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 10.5px;
   color: var(--muted);
   white-space: nowrap;
@@ -315,7 +386,7 @@ html, body {
   white-space: nowrap;
 }
 .sheet-item-meta {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 10.5px;
   color: var(--muted);
 }
@@ -566,7 +637,7 @@ html, body {
   user-select: none;
 }
 .sticky-meta {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 11.5px;
   color: var(--muted);
   padding-right: 4px;
@@ -630,7 +701,7 @@ html, body {
 .copy-label { white-space: nowrap; }
 .copy-label-sm { display: none; white-space: nowrap; }
 .ctx-chip {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 11px;
   padding: 1px 7px;
   border-radius: 4px;
@@ -743,7 +814,7 @@ html, body {
 }
 
 .ac-kind {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 9.5px;
   font-weight: 700;
   letter-spacing: 0.04em;
@@ -759,7 +830,7 @@ html, body {
 .ac-k-flag { background: rgba(247, 118, 142, 0.16); color: #f7768e; }
 
 .ac-label {
-  font-family: "JetBrains Mono", "Fira Code", ui-monospace, Menlo, monospace;
+  font-family: var(--mono-terminal);
   color: var(--text);
   white-space: nowrap;
   overflow: hidden;
@@ -789,7 +860,7 @@ html, body {
   color: var(--muted);
 }
 .ac-footer kbd {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 10px;
   padding: 0 4px;
   border-radius: 3px;
@@ -834,7 +905,7 @@ html, body {
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 13px;
   flex-shrink: 0;
   scroll-snap-align: start;
@@ -925,7 +996,7 @@ html, body {
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 .auth-logo-text {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 19px;
   font-weight: 700;
   color: var(--text);
@@ -989,7 +1060,7 @@ html, body {
   background: rgba(12, 15, 24, 0.92);
   border: 1.5px solid rgba(148, 163, 184, 0.34);
   border-radius: 10px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 24px;
   font-weight: 600;
   color: var(--text);
@@ -1346,7 +1417,7 @@ html, body {
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
@@ -1486,7 +1557,7 @@ html, body {
 }
 
 .warp-status {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-weight: 700;
   font-size: 10.5px;
   padding: 1px 6px;
@@ -1509,7 +1580,7 @@ html, body {
 }
 
 .warp-cwd {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   color: var(--block-muted);
   max-width: 65%;
   overflow: hidden;
@@ -1518,7 +1589,7 @@ html, body {
 }
 
 .warp-branch {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   color: var(--block-amber);
   background: color-mix(in srgb, var(--block-amber) 14%, transparent);
   padding: 1px 6px;
@@ -1553,7 +1624,7 @@ html, body {
 }
 
 .warp-duration {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   color: var(--block-muted);
   font-size: 10.5px;
 }
@@ -1606,7 +1677,7 @@ html, body {
   font-size: 11px;
 }
 .warp-reshape-badge {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 10.5px;
   font-weight: 600;
   color: var(--block-accent);
@@ -1734,7 +1805,7 @@ html, body {
   border-color: var(--block-accent);
 }
 .rs-count {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 10.5px;
   color: var(--block-muted);
 }
@@ -1964,7 +2035,7 @@ html, body {
   padding: 6px 10px;
   border-bottom: 1px solid var(--block-border);
   background: var(--block-elevated);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 11.5px;
 }
 .rs-diff-stat-add { color: var(--block-green); font-weight: 700; }
@@ -1981,7 +2052,7 @@ html, body {
   gap: 8px;
   padding: 6px 10px;
   background: var(--block-head-bg);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -2043,7 +2114,7 @@ html, body {
   border: 1px solid var(--block-border);
   background: transparent;
   color: var(--block-muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;
@@ -2111,6 +2182,10 @@ html, body {
 .rs-md {
   padding: 10px 14px;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  /* Terminal grid font: Latin = 1 cell, CJK = 2 cells, exactly (see
+     web/fonts/build-font.py). Everything monospace in the UI uses it so nothing
+     renders wider than the cells the terminal reserves. */
+  --mono-terminal: "oterm mono cjk", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: var(--warp-font-size, 14px);
   line-height: 1.6;
   color: var(--term-fg);
@@ -2235,7 +2310,7 @@ html, body {
   flex-shrink: 0;
 }
 .reshape-cmd {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 12px;
   color: var(--block-muted);
   overflow: hidden;
@@ -2383,7 +2458,7 @@ html, body {
 
 .warp-prompt-glyph {
   color: var(--block-accent);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 15px;
   font-weight: 700;
   line-height: 34px;
@@ -2419,7 +2494,7 @@ html, body {
   padding: 0 8px;
   border-radius: var(--btn-r);
   border: 1px solid transparent;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono-terminal);
   font-size: 13px;
   font-weight: 700;
   cursor: pointer;

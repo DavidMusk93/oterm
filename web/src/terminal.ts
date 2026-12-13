@@ -305,8 +305,12 @@ export class OtermView {
       allowProposedApi: true,
       cursorBlink: !this.coarsePointer,
       cursorStyle: "bar",
+      // Latin = 1 cell, CJK = 2 cells exactly (see web/fonts/build-font.py):
+      // the terminal reserves cells from the width table, so a font whose
+      // advances disagree paints narrower glyphs (gaps) or wider ones (ink over
+      // the neighbouring cell, clipped at the right edge).
       fontFamily:
-        '"JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", "Noto Sans Mono CJK SC", monospace',
+        '"oterm mono cjk", "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace',
       fontSize: Math.min(24, Math.max(10, savedFont)),
       lineHeight: 1.22,
       // Mobile: a long scrollback is the main memory/GC pressure source on a
@@ -431,6 +435,26 @@ export class OtermView {
       return;
     }
     if (this.webglDesired && wantsWebgl()) this.enableWebGL();
+    this.refreshScreen();
+  }
+
+  /**
+   * The webfont arrived (or changed): xterm measured its cell against the
+   * fallback font, so re-measure and re-fit. Only real metric changes trigger a
+   * resize, so calling this when nothing changed is free.
+   */
+  public handleFontsChanged(): void {
+    const before = this.cellCssSize()?.width ?? 0;
+    // Re-assigning the family makes xterm's char-size service measure again.
+    const fam = this.term.options.fontFamily;
+    this.term.options.fontFamily = `${fam} `;
+    this.term.options.fontFamily = fam;
+    const after = this.cellCssSize()?.width ?? 0;
+    if (Math.abs(after - before) < 0.01) return;
+    this.lastCols = 0;
+    this.lastRows = 0;
+    if (this.followingGrid) this.fitFontToGrid(this.term.cols);
+    this.fitNow();
     this.refreshScreen();
   }
 

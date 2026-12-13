@@ -4,3 +4,4 @@
 .env
 .DS_Store
 .tmp/
+web/fonts/__pycache__/
