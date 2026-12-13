@@ -191,6 +191,11 @@ export interface TerminalCallbacks {
   onCopyFeedback?: (ok: boolean, label?: string) => void;
   onSelectionChange?: (hasSelection: boolean) => void;
   onMobileKeyboardChange?: (open: boolean) => void;
+  /**
+   * While following another viewer's grid, the font hit its floor and the grid
+   * still does not fit: the client should switch to per-client rendering.
+   */
+  onGridUnfit?: () => void;
 }
 
 function decodeBase64Utf8(b64: string): string {
@@ -894,6 +899,14 @@ export class OtermView {
     return cell.width / Math.max(1, current);
   }
 
+  /** True when the grid currently drawn is entirely inside the container. */
+  public gridFitsContainer(): boolean {
+    const cell = this.cellCssSize();
+    const rect = this.container.getBoundingClientRect();
+    if (!cell || rect.width <= 0) return true;
+    return this.term.cols * cell.width <= rect.width + 0.5;
+  }
+
   /** Columns this container can show at the given font size (analytically). */
   private colsAtFontSize(fontSize: number): number {
     const rect = this.container.getBoundingClientRect();
@@ -1048,6 +1061,7 @@ export class OtermView {
       // Returning early here (the old behaviour) left a window that was made
       // narrower showing its left part only — every line silently lost its tail.
       this.fitFontToGrid(this.term.cols);
+      if (!this.gridFitsContainer()) this.callbacks.onGridUnfit?.();
       return { cols: this.term.cols, rows: this.term.rows };
     }
     if (this.term.options.fontSize !== this.preferredFontSize) {

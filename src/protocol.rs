@@ -23,6 +23,9 @@ pub const OP_CONTEXT: u8 = 0x18;
 pub const OP_BLOCK_SYNC: u8 = 0x19;
 pub const OP_BLOCK_EVENT: u8 = 0x1A;
 pub const OP_COMPLETE_INDEX: u8 = 0x1B;
+/// Server->client: this connection renders for its own grid (mirror mode).
+/// Sent once, right after the attach reply, before the first frame.
+pub const OP_RENDER: u8 = 0x1C;
 
 pub const SNAPSHOT_FLAG_FULL_RESET: u8 = 0x01;
 
@@ -34,6 +37,20 @@ pub struct AttachPayload {
     #[serde(default = "default_cols")]
     pub cols: u16,
     #[serde(default = "default_rows")]
+    pub rows: u16,
+    /// Ask the server to re-render the pane at `cols x rows` for this client
+    /// instead of streaming the pane's own byte stream (see `render.rs`).
+    /// Requested by a device whose screen cannot show the pane's grid.
+    #[serde(default)]
+    pub render: Option<bool>,
+}
+
+/// Payload of `OP_RENDER`: whether this connection is in mirror mode, and the
+/// grid the server is rendering for.
+#[derive(Debug, Clone, Serialize)]
+pub struct RenderModePayload {
+    pub enabled: bool,
+    pub cols: u16,
     pub rows: u16,
 }
 

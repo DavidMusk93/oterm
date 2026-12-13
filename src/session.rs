@@ -567,6 +567,49 @@ impl TerminalSession {
         self.capture_fast_snapshot(8000)
     }
 
+    /// True when the session is tmux-backed, i.e. can be re-rendered per client.
+    pub fn can_render_per_client(&self) -> bool {
+        self.tmux_socket.is_some() && self.tmux_session.is_some()
+    }
+
+    /// Logical (un-wrapped) lines with escapes, newest last.
+    ///
+    /// `tmux capture-pane -J` joins the rows tmux wrapped back into the logical
+    /// lines the program actually printed, which is what makes a re-wrap at a
+    /// *different* width faithful: re-splitting the pane's own wrapped rows would
+    /// break every long line into its chunks. Escapes are kept (`-e`) so a mirror
+    /// client still gets colours and attributes; the re-wrap is SGR-aware.
+    pub fn capture_logical_lines(&self, max_history: usize) -> Option<Vec<String>> {
+        let (sock, tname) = (self.tmux_socket.as_deref()?, self.tmux_session.as_deref()?);
+        let out = tmux_command()
+            .args([
+                "-L",
+                sock,
+                "capture-pane",
+                "-p",
+                "-e",
+                "-J",
+                "-S",
+                &format!("-{max_history}"),
+                "-t",
+                tname,
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut lines: Vec<String> = text.split('\n').map(|l| l.to_string()).collect();
+        if lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+            lines.pop();
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        Some(lines)
+    }
+
     pub fn inc_clients(&self) {
         self.clients.fetch_add(1, Ordering::SeqCst);
     }

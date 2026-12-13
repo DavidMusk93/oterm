@@ -20,6 +20,8 @@ export const OP_CONTEXT = 0x18;
 export const OP_BLOCK_SYNC = 0x19;
 export const OP_BLOCK_EVENT = 0x1A;
 export const OP_COMPLETE_INDEX = 0x1B;
+/** This connection is rendered at its own grid (mirror mode). */
+export const OP_RENDER = 0x1C;
 
 export const SNAPSHOT_FLAG_FULL_RESET = 0x01;
 
@@ -93,6 +95,12 @@ export interface CompleteIndexPayload {
   history: string[];
 }
 
+export interface RenderModePayload {
+  enabled: boolean;
+  cols: number;
+  rows: number;
+}
+
 export type ServerFrame =
   | { type: "output"; endSeq: bigint; data: Uint8Array }
   | { type: "snapshot"; endSeq: bigint; fullReset: boolean; data: Uint8Array }
@@ -104,7 +112,8 @@ export type ServerFrame =
   | { type: "complete_index"; payload: CompleteIndexPayload }
   | { type: "context"; info: ContextInfo }
   | { type: "block_sync"; payload: BlockSyncPayload }
-  | { type: "block_event"; event: BlockEvent };
+  | { type: "block_event"; event: BlockEvent }
+  | { type: "render"; payload: RenderModePayload };
 
 export function encodeInput(strOrBytes: string | Uint8Array): Uint8Array {
   const payload = typeof strOrBytes === "string" ? textEncoder.encode(strOrBytes) : strOrBytes;
@@ -163,13 +172,20 @@ export function encodeAttach(
   sessionId: string,
   lastSeq: bigint,
   cols: number,
-  rows: number
+  rows: number,
+  /**
+   * Ask the server to re-render the pane at `cols x rows` for this client
+   * instead of streaming bytes authored for the pane's grid. Used when this
+   * screen cannot show that grid (see README: per-client rendering).
+   */
+  render?: boolean
 ): Uint8Array {
   const json = JSON.stringify({
     session_id: sessionId,
     last_seq: Number(lastSeq),
     cols,
     rows,
+    ...(render === undefined ? {} : { render }),
   });
   const payload = textEncoder.encode(json);
   const out = new Uint8Array(1 + payload.length);
@@ -243,6 +259,10 @@ export function decodeServerFrame(buffer: ArrayBuffer): ServerFrame | null {
     case OP_BLOCK_EVENT: {
       const event = JSON.parse(textDecoder.decode(bytes.subarray(1))) as BlockEvent;
       return { type: "block_event", event };
+    }
+    case OP_RENDER: {
+      const payload = JSON.parse(textDecoder.decode(bytes.subarray(1))) as RenderModePayload;
+      return { type: "render", payload };
     }
     case OP_COMPLETE_INDEX: {
       const payload = JSON.parse(textDecoder.decode(bytes.subarray(1))) as CompleteIndexPayload;

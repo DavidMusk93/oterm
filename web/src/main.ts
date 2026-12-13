@@ -237,6 +237,19 @@ class OtermApp {
   private warpDraftBySession = new Map<string, string>();
   private sheetOpen = false;
   private soleViewerProbe: Promise<void> | null = null;
+  /// True while the server renders this session for THIS screen's grid (mirror
+  /// mode): the local grid is authoritative, the pane's grid is irrelevant, and
+  /// this client never negotiates it. Set by the server's `render` frame.
+  private mirrorMode = false;
+  /// Set when the human taps the size badge while mirroring: leave mirror mode
+  /// and take the pane's grid on the next session frame.
+  private claimAfterMirror = false;
+  /// Set when the server declines to render for this grid (non-tmux session), so
+  /// the client does not keep re-attaching in a loop.
+  private mirrorRefused = false;
+  /// True when the attach that is in flight asked for mirror mode.
+  private mirrorAsked = false;
+  private unfitTimer: number | null = null;
   /// Grid key already warned about, so a clipped very wide grid tells the human
   /// once per geometry instead of on every session frame.
   private gridWarnKey = "";
@@ -492,6 +505,7 @@ class OtermApp {
           !hasSelection || this.effectiveRenderMode === "blocks"
         );
       },
+      onGridUnfit: () => this.scheduleUnfitAudit(),
       onMobileKeyboardChange: (open) => {
         // The OS keyboard is a single global resource. Only the visible session
         // may summon it, but hiding a session that owned it must always release
@@ -1090,7 +1104,16 @@ class OtermApp {
     this.sizeBadge.title = "Session grid (click to fit this session to this screen)";
     this.sizeBadge.style.cursor = "pointer";
     // The ONLY path that resizes a session from the browser: an explicit choice.
-    this.sizeBadge.addEventListener("click", () => this.fitSessionToScreen());
+    this.sizeBadge.addEventListener("click", () => {
+      if (this.mirrorMode) {
+        // Stop being a mirror and take the pane's grid instead.
+        this.claimAfterMirror = true;
+        this.mirrorMode = false;
+        this.attachActiveSession(false);
+        return;
+      }
+      this.fitSessionToScreen();
+    });
 
     // Mobile session switcher (bottom sheet)
     this.sessionPill.addEventListener("click", () => this.openSessionSheet());
@@ -2023,6 +2046,31 @@ class OtermApp {
     const rows = info.rows ?? cur.rows;
     this.lastGridCols = cols;
     this.lastSentSize = `${cols}x${rows}`;
+    if (this.claimAfterMirror) {
+      // The human tapped the size badge while mirroring: leave mirror mode and
+      // take the pane's grid for this screen (the one explicit resize path).
+      this.claimAfterMirror = false;
+      this.fitSessionToScreen();
+      return;
+    }
+    if (this.mirrorMode) {
+      // The server is rendering for our grid: the pane's geometry must not be
+      // adopted, and typing/resizing must never be turned into a claim.
+      if (this.view.canDisplayGrid(cols)) {
+        // This screen grew (rotation, resized window): stop mirroring and rejoin
+        // the shared stream as a normal follower.
+        this.mirrorMode = false;
+        this.attachActiveSession(false);
+        return;
+      }
+      const own = this.view.gridSize();
+      this.sizeBadge.textContent = `${own.cols}×${own.rows}`;
+      this.sizeBadge.title = `Rendered for this screen (session is ${cols} columns) · click to use the session grid`;
+      this.sizeBadge.classList.remove("grid-clipped");
+      this.sizeBadge.classList.add("claimable");
+      this.gridWarnKey = "";
+      return;
+    }
     this.sizeBadge.textContent = `${cols}×${rows}`;
 
     if (cols === cur.cols && rows === cur.rows) {
@@ -2042,10 +2090,11 @@ class OtermApp {
         // left, and it can never fight another device because there is none.
         void this.confirmSoleViewerThenFit();
       } else if (this.followingPane && !this.view.canDisplayGrid(cols)) {
-        // Following a grid this screen cannot show even at the smallest legible
-        // font. Never resize the session for that — the human decides via the
-        // size badge — but say it instead of silently clipping the right edge.
-        this.warnGridDoesNotFit(cols);
+        // Following a grid this screen cannot show at any legible font (the
+        // window was made narrower, say). Never resize the session for that —
+        // switch to per-client rendering instead, and only fall back to the
+        // amber badge if the server cannot render this session.
+        if (this.requestMirrorOrWarn(cols)) return;
       } else {
         this.gridWarnKey = "";
       }
@@ -2068,13 +2117,11 @@ class OtermApp {
     }
     if (this.view.canDisplayGrid(cols)) this.sizeBadge.classList.remove("grid-clipped");
     if (!this.view.canDisplayGrid(cols)) {
-      // Another device owns a grid this screen cannot show even at the smallest
-      // legible font. Resizing the session would reflow their screen (tmux
-      // reflow is lossy) — that is exactly the "oterm keeps switching my
-      // window" behaviour, so it is never done automatically. Adopt the grid
-      // (bytes must match the pane) and tell the human, with the badge as the
-      // one-tap deliberate fix.
-      this.warnGridDoesNotFit(cols);
+      // Another device owns a grid this screen cannot show at any legible font.
+      // Adopting it would clip the right-hand columns; resizing would reflow the
+      // other device. Ask the server to render for THIS grid instead (mirror
+      // mode): nobody is disturbed and nothing is lost.
+      if (this.requestMirrorOrWarn(cols)) return;
     }
     const colsChanged = cols !== cur.cols;
     if (colsChanged) this.bufferTrusted = false;
@@ -2629,6 +2676,19 @@ class OtermApp {
           }
           break;
         }
+        case "render": {
+          // The server confirms whether this connection is mirrored.
+          this.mirrorMode = frame.payload.enabled;
+          // Only a refusal of an actual request counts (the server answers every
+          // attach, including the normal non-mirror ones).
+          if (!frame.payload.enabled && this.mirrorAsked) this.mirrorRefused = true;
+          if (this.mirrorMode) {
+            this.followingPane = false;
+            this.view.setFollowingPane(false);
+            this.sizeBadge.classList.add("claimable");
+          }
+          break;
+        }
         case "session": {
           this.mergeSessionInfo(frame.info);
           this.onSessionInfo(frame.info);
@@ -2810,7 +2870,9 @@ class OtermApp {
   /** Sends ATTACH with an explicit grid (used for adopting, not claiming). */
   private attachGrid(cols: number, rows: number, lastSeq: bigint): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.activeSessionId) return;
-    this.ws.send(encodeAttach(this.activeSessionId, lastSeq, cols, rows));
+    this.ws.send(
+      encodeAttach(this.activeSessionId, lastSeq, cols, rows, this.mirrorMode ? true : undefined)
+    );
   }
 
   private attachActiveSession(forceFullSnapshot: boolean): void {
@@ -2829,10 +2891,27 @@ class OtermApp {
     // reset here — it was restored from `uiStates` by the switch and a
     // reconnect must not flip a live TUI session's surface.
     this.attachedSessionId = null;
-    this.view.setFollowingPane(this.followingPane);
+    // Mirror decision: the pane's grid comes from the session list (it is what
+    // the PTY is currently laid out for). If this screen cannot show it, ask the
+    // server to re-render at our own grid instead of adopting and mutating the
+    // session — that is what keeps a phone from constraining a desktop.
+    const paneCols = this.activeSession()?.cols ?? 0;
+    const wantRender = !this.claimAfterMirror && paneCols > 0 && !this.view.canDisplayGrid(paneCols);
+    this.mirrorMode = wantRender;
+    this.mirrorAsked = wantRender;
+    this.mirrorRefused = false;
+    if (this.mirrorMode) {
+      // Our own grid is authoritative; `fitNow` must be allowed to size it.
+      this.followingPane = false;
+      this.view.setFollowingPane(false);
+    } else {
+      this.view.setFollowingPane(this.followingPane);
+    }
     const { cols, rows } = this.view.fitNow();
-    const lastSeq = forceFullSnapshot ? 0n : this.view.lastAppliedSeq;
-    this.ws.send(encodeAttach(this.activeSessionId, lastSeq, cols, rows));
+    // A mirror's byte offsets are synthetic and per-connection: always start at 0
+    // so the first frame (a full screen) is applied to a clean terminal.
+    const lastSeq = this.mirrorMode || forceFullSnapshot ? 0n : this.view.lastAppliedSeq;
+    this.ws.send(encodeAttach(this.activeSessionId, lastSeq, cols, rows, this.mirrorMode ? true : undefined));
   }
 
   private submitWarpCommand(cmd: string): void {
@@ -2962,6 +3041,43 @@ class OtermApp {
    * bottom, so scroll state alone would hide the only affordance that
    * unwinds copy-mode.
    */
+  /**
+   * Debounced: a follower whose grid no longer fits at the font floor switches to
+   * per-client rendering. Resizes arrive in bursts (keyboard animation, window
+   * drag), so the decision waits for the layout to settle and is re-verified
+   * against the real measurement before re-attaching.
+   */
+  private scheduleUnfitAudit(): void {
+    if (this.unfitTimer !== null) return;
+    this.unfitTimer = window.setTimeout(() => {
+      this.unfitTimer = null;
+      if (!this.authenticated || !this.activeSessionId) return;
+      if (this.attachedSessionId !== this.activeSessionId) return;
+      if (this.mirrorMode || this.mirrorRefused) return;
+      if (this.view.gridFitsContainer()) return;
+      this.attachActiveSession(false);
+    }, 220);
+  }
+
+  /**
+   * A follower that cannot show the grid becomes a mirror (the server renders
+   * for this screen). Returns true when the caller should stop processing this
+   * frame; false only when mirroring is unavailable and the badge warning is the
+   * remaining option.
+   */
+  private requestMirrorOrWarn(cols: number): boolean {
+    if (this.mirrorMode) {
+      this.warnGridDoesNotFit(cols);
+      return false;
+    }
+    if (this.mirrorRefused) {
+      this.warnGridDoesNotFit(cols);
+      return false;
+    }
+    this.attachActiveSession(false);
+    return true;
+  }
+
   /**
    * Says (once per geometry) that this screen physically cannot show all of the
    * session's columns, and points at the one-tap fix. Silent clipping is what

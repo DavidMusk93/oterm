@@ -5,6 +5,7 @@ mod complete;
 mod config;
 mod metrics;
 mod protocol;
+mod render;
 mod ringbuf;
 mod server;
 mod session;
