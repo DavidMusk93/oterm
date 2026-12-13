@@ -7,6 +7,18 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SearchAddon } from "@xterm/addon-search";
 import { copyTextToClipboard } from "./clipboard";
 
+/**
+ * Font stack used by terminals created from now on. The app sets this to the
+ * chosen family before the first view is built (see web/src/fonts.ts); existing
+ * views are switched with `OtermView.setFontFamily`.
+ */
+let defaultFontFamily =
+  '"oterm mono maple", "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, monospace';
+
+export function setDefaultFontFamily(stack: string): void {
+  defaultFontFamily = stack;
+}
+
 export const THEMES: Record<string, ITheme> = {
   tokyo: {
     background: "#131620",
@@ -305,12 +317,10 @@ export class OtermView {
       allowProposedApi: true,
       cursorBlink: !this.coarsePointer,
       cursorStyle: "bar",
-      // Latin = 1 cell, CJK = 2 cells exactly (see web/fonts/build-font.py):
-      // the terminal reserves cells from the width table, so a font whose
-      // advances disagree paints narrower glyphs (gaps) or wider ones (ink over
-      // the neighbouring cell, clipped at the right edge).
-      fontFamily:
-        '"oterm mono cjk", "JetBrains Mono", "Fira Code", "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+      // Every glyph must advance exactly the cells the terminal reserves for it
+      // (Latin 1, CJK 2): see web/fonts/build-font.py. A font that disagrees
+      // paints gaps, or ink over the neighbouring cell and off the right edge.
+      fontFamily: defaultFontFamily,
       fontSize: Math.min(24, Math.max(10, savedFont)),
       lineHeight: 1.22,
       // Mobile: a long scrollback is the main memory/GC pressure source on a
@@ -436,6 +446,22 @@ export class OtermView {
     }
     if (this.webglDesired && wantsWebgl()) this.enableWebGL();
     this.refreshScreen();
+  }
+
+  /**
+   * Switches the terminal font stack (Maple / JetBrains / system), re-measures
+   * the cell and re-fits. All shipped families share the 0.6 em cell, so this
+   * changes glyph shapes without changing the grid.
+   */
+  public setFontFamily(stack: string): void {
+    if (this.term.options.fontFamily === stack) return;
+    this.term.options.fontFamily = stack;
+    this.lastCols = 0;
+    this.lastRows = 0;
+    if (this.followingGrid) this.fitFontToGrid(this.term.cols);
+    this.fitNow();
+    this.refreshScreen();
+    this.callbacks.onLayoutChanged?.();
   }
 
   /**

@@ -11,7 +11,8 @@ import {
   type SessionInfo,
   type BlockSyncPayload,
 } from "./protocol";
-import { OtermView, type TerminalCallbacks } from "./terminal";
+import { OtermView, setDefaultFontFamily, type TerminalCallbacks } from "./terminal";
+import { FAMILIES, applyFontId, fontById, loadFontFamily, storedFontId } from "./fonts";
 import { WarpBlocksView } from "./blocks_view";
 import { WarpInputBar } from "./input_bar";
 import {
@@ -253,6 +254,8 @@ class OtermApp {
   /// Grid key already warned about, so a clipped very wide grid tells the human
   /// once per geometry instead of on every session frame.
   private gridWarnKey = "";
+  /// Terminal webfont family id (persisted). See web/src/fonts.ts.
+  private fontId = storedFontId();
 
   /// Device-local screen cache: id -> serialized screen + the byte offset it
   /// corresponds to. Purely a head start; a server snapshot always wins.
@@ -341,6 +344,7 @@ class OtermApp {
   /** True once a real keystroke/paste touched the OTP field (autofill must not auto-submit). */
   private otpUserTyped = false;
 
+  private fontSelect = document.getElementById("font-select") as HTMLSelectElement | null;
   private searchBar = document.getElementById("search-bar")!;
   private searchInput = document.getElementById("search-input") as HTMLInputElement;
 
@@ -356,23 +360,33 @@ class OtermApp {
   }
 
   /**
+   * Switches the terminal font at runtime: load the face, apply the stack to
+   * every session view (and the UI chrome), re-measure and re-fit.
+   */
+  private async setFontFamily(id: string): Promise<void> {
+    const fam = fontById(id);
+    this.fontId = fam.id;
+    applyFontId(fam.id);
+    setDefaultFontFamily(fam.stack);
+    await loadFontFamily(fam);
+    this.forEachView((v) => v.setFontFamily(fam.stack));
+    this.toast(`Font: ${fam.label}`);
+  }
+
+  /**
    * Waits for the terminal webfont (Regular + Bold) and re-fits every live view
    * once it is loaded. `font-display: swap` means the UI is usable before the
    * font arrives, but the terminal grid would be measured against the fallback,
    * so the load must be awaited rather than raced.
    */
   private async loadTerminalFont(): Promise<void> {
+    const fam = fontById(this.fontId);
+    applyFontId(fam.id);
+    // The stack must be in place before the first xterm measures its cell.
+    setDefaultFontFamily(fam.stack);
+    await loadFontFamily(fam);
     const fonts = (document as Document & { fonts?: FontFaceSet }).fonts;
     if (!fonts) return;
-    const FAMILY = '"oterm mono cjk"';
-    try {
-      await Promise.all([
-        fonts.load(`400 16px ${FAMILY}`),
-        fonts.load(`700 16px ${FAMILY}`),
-      ]);
-    } catch {
-      // Font unavailable: the stack falls back to the system monospace.
-    }
     // A late face (cache miss) must not leave the grid drawn with the wrong cell
     // width: once the font set settles, re-measure and re-fit every session view.
     void fonts.ready.then(() => {
@@ -934,6 +948,16 @@ class OtermApp {
       this.forEachView((v) => v.setTheme(themeSel.value));
       this.view.focus();
     });
+
+    // Terminal font family (Maples Mono / JetBrains Mono / system). Both
+    // webfonts share the 0.6 em cell, so a switch keeps the grid geometry and
+    // only re-measures glyphs.
+    if (this.fontSelect) {
+      this.fontSelect.value = this.fontId;
+      this.fontSelect.addEventListener("change", () => {
+        void this.setFontFamily(this.fontSelect!.value);
+      });
+    }
 
     // Font buttons. On touch devices the tap must not steal focus from the
     // xterm helper textarea (a plain button mousedown would blur it, which

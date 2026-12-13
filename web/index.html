@@ -7,8 +7,11 @@
   <title>oterm</title>
   <link rel="icon" type="image/svg+xml" href="./logo.svg?v=4" />
   <link rel="stylesheet" href="./xterm.css" />
-  <link rel="preload" as="font" type="font/woff2" href="./fonts/oterm-mono-cjk.woff2" crossorigin />
-  <link rel="stylesheet" href="./styles.css?v=27" />
+  <!-- Preload the default terminal face: a font that arrives after xterm opened
+       would leave the grid measured against the fallback. -->
+  <link rel="preload" as="font" type="font/woff2" href="./fonts/maple-0.woff2" crossorigin />
+  <link rel="preload" as="font" type="font/woff2" href="./fonts/maple-1.woff2" crossorigin />
+  <link rel="stylesheet" href="./styles.css?v=28" />
 </head>
 <body>
   <div id="app">
@@ -35,6 +38,11 @@
         <span id="size-badge" class="badge hide-sm">80×24</span>
         <button id="btn-font-dec" class="icon-btn" data-topbar-id="tb_font_dec" title="Decrease font (Ctrl+-)">A-</button>
         <button id="btn-font-inc" class="icon-btn" data-topbar-id="tb_font_inc" title="Increase font (Ctrl++)">A+</button>
+        <select id="font-select" class="theme-select hide-sm" title="Terminal font">
+          <option value="maple">Maple Mono</option>
+          <option value="jb">JetBrains Mono</option>
+          <option value="system">System mono</option>
+        </select>
         <select id="theme-select" class="theme-select hide-sm" title="Terminal theme">
           <option value="tokyo">Tokyo Night</option>
           <option value="catppuccin">Catppuccin</option>
@@ -291,6 +299,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=42"></script>
+  <script type="module" src="./app.js?v=43"></script>
 </body>
 </html>

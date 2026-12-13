@@ -1,69 +1,4 @@
-/* oterm's terminal font: Sarasa Mono SC, with every glyph whose advance
-   disagreed with the terminal's cell count horizontally rescaled, then subset to
-   ASCII/Latin-1/punctuation/arrows/box/blocks/shapes/braille/CJK punctuation/
-   kana/fullwidth/GB2312. Built by web/fonts/build-font.py; loaded lazily (only
-   when the terminal actually renders). */
-@font-face {
-  font-family: "oterm mono cjk";
-  src: url("./fonts/oterm-mono-cjk.woff2") format("woff2");
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-  unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+2190-21FF, U+2460-24FF,
-    U+2500-259F, U+25A0-27BF, U+2800-28FF, U+3000-303F, U+3040-30FF, U+4E00-9FFF,
-    U+FF00-FFEF;
-}
-@font-face {
-  font-family: "oterm mono cjk";
-  src: url("./fonts/oterm-mono-cjk-bold.woff2") format("woff2");
-  font-weight: 700;
-  font-style: normal;
-  font-display: swap;
-  unicode-range: U+0020-007E, U+00A0-00FF, U+2000-206F, U+2190-21FF, U+2460-24FF,
-    U+2500-259F, U+25A0-27BF, U+2800-28FF, U+3000-303F, U+3040-30FF, U+4E00-9FFF,
-    U+FF00-FFEF;
-}
 
-/* Same-metric completion: codepoints the CJK font does not carry, taken from
-   DejaVu Sans Mono and rescaled to the same 0.5 em cell. Declared under the same
-   family so the browser only reaches for it when the first face has no glyph. */
-@font-face {
-  font-family: "oterm mono cjk";
-  src: url("./fonts/oterm-mono-fallback.woff2") format("woff2");
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-  unicode-range: U+00A0-00FF, U+2190-21FF, U+2460-24FF, U+2500-259F, U+25A0-27BF,
-    U+2800-28FF, U+3000-303F;
-}
-@font-face {
-  font-family: "oterm mono cjk";
-  src: url("./fonts/oterm-mono-fallback-bold.woff2") format("woff2");
-  font-weight: 700;
-  font-style: normal;
-  font-display: swap;
-  unicode-range: U+00A0-00FF, U+2190-21FF, U+2460-24FF, U+2500-259F, U+25A0-27BF,
-    U+2800-28FF, U+3000-303F;
-}
-
-/* Last resort: symbols neither face carries (⚞ ⚢ …), squeezed from a
-   proportional source to exactly one cell so they cannot overrun the grid. */
-@font-face {
-  font-family: "oterm mono cjk";
-  src: url("./fonts/oterm-mono-symbols.woff2") format("woff2");
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-  unicode-range: U+25A0-27BF;
-}
-@font-face {
-  font-family: "oterm mono cjk";
-  src: url("./fonts/oterm-mono-symbols-bold.woff2") format("woff2");
-  font-weight: 700;
-  font-style: normal;
-  font-display: swap;
-  unicode-range: U+25A0-27BF;
-}
 
 :root {
   --bg: #0f111a;
@@ -106,10 +41,10 @@ html, body {
   background: var(--term-bg);
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-  /* Terminal grid font: Latin = 1 cell, CJK = 2 cells, exactly (see
-     web/fonts/build-font.py). Everything monospace in the UI uses it so nothing
-     renders wider than the cells the terminal reserves. */
-  --mono-terminal: "oterm mono cjk", ui-monospace, SFMono-Regular, Menlo, monospace;
+  /* Terminal grid font: every glyph advances exactly as many cells as the
+     terminal reserves for it (see web/fonts/build-font.py). Swappable at
+     runtime; every family shares the 0.6 em cell. */
+  --mono-terminal: "oterm mono maple", ui-monospace, SFMono-Regular, Menlo, monospace;
   -webkit-font-smoothing: antialiased;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
@@ -2182,10 +2117,6 @@ html, body {
 .rs-md {
   padding: 10px 14px;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-  /* Terminal grid font: Latin = 1 cell, CJK = 2 cells, exactly (see
-     web/fonts/build-font.py). Everything monospace in the UI uses it so nothing
-     renders wider than the cells the terminal reserves. */
-  --mono-terminal: "oterm mono cjk", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: var(--warp-font-size, 14px);
   line-height: 1.6;
   color: var(--term-fg);
@@ -2611,4 +2542,13 @@ html, body {
   overflow-wrap: anywhere;
   user-select: text;
   -webkit-user-select: text;
+}
+
+/* Font choice (persisted, applied to the terminal and the whole UI). Both
+   webfont families sit on the same 0.6 em cell, so switching never reflows. */
+:root[data-font="jb"] {
+  --mono-terminal: "oterm mono jb", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+:root[data-font="system"] {
+  --mono-terminal: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
