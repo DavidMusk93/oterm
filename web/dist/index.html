@@ -11,7 +11,7 @@
        would leave the grid measured against the fallback. -->
   <link rel="preload" as="font" type="font/woff2" href="./fonts/jb-0.woff2" crossorigin />
   <link rel="preload" as="font" type="font/woff2" href="./fonts/jb-1.woff2" crossorigin />
-  <link rel="stylesheet" href="./styles.css?v=29" />
+  <link rel="stylesheet" href="./styles.css?v=30" />
 </head>
 <body>
   <div id="app">
@@ -124,8 +124,10 @@
       <button id="btn-copy-selection" class="copy-sel-fab hidden" type="button" title="Copy selected text">⧉ Copy Selection</button>
       <div id="sticky-history-pill" class="sticky-pill hidden">
         <span id="sticky-lines-text" class="sticky-meta">↑ History</span>
+        <button id="btn-sticky-page-up" class="sticky-btn sticky-page" title="Scroll up one screen">⇡</button>
         <button id="btn-sticky-prev" class="sticky-btn" title="Previous command block">↑ Prev</button>
         <button id="btn-sticky-next" class="sticky-btn" title="Next command block">↓ Next</button>
+        <button id="btn-sticky-page-down" class="sticky-btn sticky-page" title="Scroll down one screen">⇣</button>
         <button id="btn-scroll-bottom" class="sticky-btn sticky-primary" title="Jump to latest output">↓ Latest</button>
       </div>
     </main>
@@ -299,6 +301,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=44"></script>
+  <script type="module" src="./app.js?v=45"></script>
 </body>
 </html>

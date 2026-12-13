@@ -1277,8 +1277,47 @@ export class OtermView {
     const max = Math.max(0, vp.scrollHeight - vp.clientHeight);
     const before = vp.scrollTop;
     const next = Math.min(max, Math.max(0, before + px));
-    if (next !== before) vp.scrollTop = next;
+    if (next !== before) {
+      vp.scrollTop = next;
+      // Setting scrollTop from script does not reliably reach xterm's onScroll,
+      // and the history pill is driven by that state: a finger scroll used to
+      // leave the pill hidden (so "jump to latest" had nothing to tap).
+      this.emitScrollState();
+    }
     return next - before;
+  }
+
+  /** One screenful up (-1) or down (+1), animated. */
+  public scrollPage(direction: -1 | 1): void {
+    const cell = this.cellCssSize();
+    const vp = this.getViewportElement();
+    if (!cell || !vp) return;
+    const page = Math.max(1, this.term.rows - 2) * cell.height;
+    this.scrollLocalSmoothBy(direction * page, 200);
+  }
+
+  /** Smooth (rAF) version used by the pill's page buttons. */
+  public scrollLocalSmoothBy(px: number, durationMs = 180): void {
+    const vp = this.getViewportElement();
+    if (!vp || px === 0) return;
+    const start = vp.scrollTop;
+    const max = Math.max(0, vp.scrollHeight - vp.clientHeight);
+    const target = Math.min(max, Math.max(0, start + px));
+    if (target === start) return;
+    const t0 = performance.now();
+    const step = () => {
+      const t = Math.min(1, (performance.now() - t0) / durationMs);
+      // ease-out: fast start, gentle landing, like a native list fling
+      const ease = 1 - (1 - t) * (1 - t);
+      const next = start + (target - start) * ease;
+      if (Math.abs(next - vp.scrollTop) > 0.5) {
+        vp.scrollTop = next;
+        this.emitScrollState();
+      }
+      if (t < 1) window.requestAnimationFrame(step);
+      else this.emitScrollState();
+    };
+    window.requestAnimationFrame(step);
   }
 
   public localAtTop(): boolean {

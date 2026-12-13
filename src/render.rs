@@ -27,6 +27,10 @@
 //! the program inside the PTY was told one size — and is why this is opt-in for
 //! the device that cannot display the grid, not a global mode.
 
+/// Cap on how many lines one scroll frame may carry: bursts keep their order,
+/// they just arrive in a few frames instead of one huge write.
+const MIRROR_MAX_SCROLL: usize = 600;
+
 /// Display width of one char in terminal cells: 0 for combining/zero-width, 2
 /// for East-Asian wide, 1 otherwise. Mirrors the client-side predictor so a
 /// re-wrapped line occupies the same cells the terminal will paint.
@@ -165,8 +169,18 @@ pub fn reflow(lines: &[String], cols: usize) -> Vec<String> {
 pub struct FrameRenderer {
     cols: usize,
     rows: usize,
-    /// Visible screen as last rendered (rows, each already reflowed).
+    /// Visible screen as last rendered (padded to `rows`).
     prev: Vec<String>,
+    /// How many wrapped lines the last capture had, and its first line: together
+    /// they tell "the capture grew by n lines" apart from "the window slid",
+    /// which is what decides between appending (scrollback!) and repainting.
+    known_len: usize,
+    window_first: String,
+    /// Size of the server's capture window, so "is the window saturated?" can be
+    /// answered: while the capture is shorter than the window it always starts
+    /// at the same history offset, and growth of the line count is trustworthy
+    /// even if the first line was rewritten (a prompt echoing the command).
+    capture_cap: usize,
 }
 
 impl FrameRenderer {
@@ -175,7 +189,15 @@ impl FrameRenderer {
             cols: cols.max(2),
             rows: rows.max(1),
             prev: Vec::new(),
+            known_len: 0,
+            window_first: String::new(),
+            capture_cap: 700,
         }
+    }
+
+    /// Tells the renderer how many lines the server captures per frame.
+    pub fn set_capture_cap(&mut self, cap: usize) {
+        self.capture_cap = cap.max(1);
     }
 
     pub fn grid(&self) -> (usize, usize) {
@@ -187,11 +209,20 @@ impl FrameRenderer {
         self.cols = cols.max(2);
         self.rows = rows.max(1);
         self.prev.clear();
+        self.known_len = 0;
+        self.window_first.clear();
     }
 
     fn screen_of(&self, wrapped: &[String]) -> Vec<String> {
         let take = wrapped.len().min(self.rows);
-        wrapped[wrapped.len() - take..].to_vec()
+        let mut out = wrapped[wrapped.len() - take..].to_vec();
+        // `capture-pane` trims trailing blank lines, so a partly filled screen
+        // arrives shorter than `rows`. Pad it: the append path compares whole
+        // screens and the client's screen really is `rows` lines tall.
+        while out.len() < self.rows {
+            out.push(String::new());
+        }
+        out
     }
 
     fn cursor_move(screen: &[String]) -> String {
@@ -228,13 +259,93 @@ impl FrameRenderer {
         out.push_str("\x1b[0m");
         out.push_str(&Self::cursor_move(&screen));
         self.prev = screen;
+        self.known_len = wrapped.len();
+        self.window_first = wrapped.first().cloned().unwrap_or_default();
         out.into_bytes()
     }
 
+    /// Appends the lines the pane produced since the last frame, as ordinary
+    /// output, then repairs only the rows that are still wrong.
+    ///
+    /// A mirror frame that just rewrote the visible rows gave the client no
+    /// history at all: finger scrolling had nothing to move and "jump to latest"
+    /// had nothing to jump to. Here the capture's own growth is the signal — while
+    /// the capture window is stable (`window_first` unchanged) every new line is
+    /// real output, so it is written below the screen, which scrolls it into
+    /// scrollback. Scrolling is then local (zero network) on the client.
+    ///
+    /// ```text
+    ///  known_len ──► new capture
+    ///   [ p, 1..60 ]            [ p, 1..60, 61..70 ]
+    ///                     append ┘   ▲ 10 lines land in scrollback
+    ///  then repaint only the rows that the shift could not bring into place
+    ///  (a short/padded screen, or a TUI that also redrew in place).
+    /// ```
+    fn append_frame(&mut self, wrapped: &[String]) -> Option<Vec<u8>> {
+        if self.known_len == 0 || self.window_first.is_empty() {
+            return None;
+        }
+        let window_stable = wrapped.first().map(|s| s.as_str()) == Some(self.window_first.as_str())
+            || wrapped.len() + self.rows < self.capture_cap;
+        if !window_stable {
+            return None; // window slid: growth is unmeasurable, repaint instead
+        }
+        if wrapped.len() <= self.known_len {
+            return None;
+        }
+        let rows = self.rows;
+        let extra = &wrapped[self.known_len..];
+        let screen = self.screen_of(wrapped);
+        // What the client will show after those lines scroll through.
+        let mut client_screen: Vec<String> = if extra.len() >= rows {
+            extra[extra.len() - rows..].to_vec()
+        } else {
+            let mut s = self.prev[extra.len().min(self.prev.len())..].to_vec();
+            s.extend_from_slice(extra);
+            while s.len() < rows {
+                s.push(String::new());
+            }
+            s.truncate(rows);
+            s
+        };
+        let mut out = String::with_capacity(extra.len() * (self.cols + 8) + rows * 8);
+        out.push_str(&format!("\x1b[{rows};1H"));
+        for line in extra {
+            out.push_str("\r\n\x1b[0m");
+            out.push_str(line);
+            out.push_str("\x1b[K");
+        }
+        for (r, line) in screen.iter().enumerate() {
+            if client_screen.get(r).map(|c| c != line).unwrap_or(true) {
+                out.push_str(&format!("\x1b[{};1H\x1b[0m", r + 1));
+                out.push_str(line);
+                out.push_str("\x1b[K");
+                if let Some(slot) = client_screen.get_mut(r) {
+                    *slot = line.clone();
+                }
+            }
+        }
+        out.push_str(&Self::cursor_move(&screen));
+        self.prev = screen;
+        self.known_len = wrapped.len();
+        Some(out.into_bytes())
+    }
+
     /// Only the rows that changed since the previous frame.
+    ///
+    /// When the new capture is the previous one *plus* new lines at the bottom
+    /// (which is what ordinary shell/agent output does), the new lines are
+    /// appended as real lines so they land in the client's scrollback: a mirror
+    /// that only ever rewrote the visible rows had no history at all, so finger
+    /// scrolling had nothing to move and "jump to latest" had nothing to jump.
+    /// In-place repaints (a TUI redrawing its screen) still use cursor-addressed
+    /// row diffs.
     pub fn diff_frame(&mut self, logical: &[String]) -> Option<Vec<u8>> {
         let wrapped = reflow(logical, self.cols);
         let screen = self.screen_of(&wrapped);
+        if let Some(appended) = self.append_frame(&wrapped) {
+            return Some(appended);
+        }
         let mut out = String::new();
         for (r, line) in screen.iter().enumerate() {
             let changed = self.prev.get(r).map(|p| p != line).unwrap_or(true);
@@ -253,6 +364,8 @@ impl FrameRenderer {
         let unchanged = out.is_empty();
         out.push_str(&Self::cursor_move(&screen));
         self.prev = screen;
+        self.known_len = wrapped.len();
+        self.window_first = wrapped.first().cloned().unwrap_or_default();
         if unchanged {
             // Cursor-only frame: still worth sending, it is ~10 bytes, unless the
             // cursor already sits there (the caller coalesces frames anyway).
@@ -306,6 +419,80 @@ mod tests {
         assert!(text.contains("\x1b[2;1H"), "only row 2 is rewritten: {text:?}");
         assert!(text.contains('B'));
         assert!(!text.contains("\x1b[1;1H"));
+    }
+
+    #[test]
+    fn padded_fresh_screen_still_gets_history() {
+        // a fresh pane: one content line, the rest padding
+        let mut fr = FrameRenderer::new(20, 4);
+        fr.full_frame(&[
+            "prompt".into(),
+            "".into(),
+            "".into(),
+            "".into(),
+        ]);
+        // burst of 6 lines arrives in one frame
+        let mut burst = vec!["prompt".to_string(), "cmd".to_string()];
+        burst.extend((1..=6).map(|i| i.to_string()));
+        let frame = String::from_utf8_lossy(&fr.diff_frame(&burst).unwrap()).to_string();
+        assert!(frame.contains("\r\n"), "appends lines: {frame:?}");
+        assert!(frame.contains("6"), "the newest line is written: {frame:?}");
+    }
+
+    #[test]
+    fn growth_is_appended_as_real_lines() {
+        let mut fr = FrameRenderer::new(10, 3);
+        fr.full_frame(&["l1".into(), "l2".into(), "l3".into()]);
+        let frame = String::from_utf8_lossy(
+            &fr.diff_frame(&["l1".into(), "l2".into(), "l3".into(), "l4".into()]).unwrap(),
+        )
+        .to_string();
+        assert!(frame.contains("\r\n"), "scrolls instead of repainting: {frame:?}");
+        assert!(frame.contains("l4"), "new line written: {frame:?}");
+        assert!(!frame.contains("l1\x1b[K"), "existing rows are not rewritten: {frame:?}");
+    }
+
+    #[test]
+    fn dense_screen_scrolling_is_appended() {
+        let mut fr = FrameRenderer::new(40, 4);
+        fr.full_frame(&["prompt".into(), "".into(), "".into(), "".into()]);
+        let burst1: Vec<String> = std::iter::once("prompt".to_string())
+            .chain((1..=8).map(|i| i.to_string()))
+            .collect();
+        let _ = fr.diff_frame(&burst1); // blank-padded screen: no match, row diff
+        let burst2: Vec<String> = std::iter::once("prompt".to_string())
+            .chain((1..=12).map(|i| i.to_string()))
+            .collect();
+        let frame = String::from_utf8_lossy(&fr.diff_frame(&burst2).unwrap()).to_string();
+        assert!(
+            frame.contains("\r\n"),
+            "dense screens must scroll, not repaint: {frame:?}"
+        );
+        assert!(frame.contains("12"), "new lines written: {frame:?}");
+    }
+
+    #[test]
+    fn burst_growth_is_appended_too() {
+        let mut fr = FrameRenderer::new(10, 2);
+        fr.full_frame(&["a".into(), "b".into()]);
+        let many: Vec<String> = (0..6).map(|i| format!("n{i}")).collect();
+        let mut all = vec!["a".to_string(), "b".to_string()];
+        all.extend(many);
+        let frame = String::from_utf8_lossy(&fr.diff_frame(&all).unwrap()).to_string();
+        assert_eq!(frame.matches("\r\n").count(), 6, "one scroll per new line: {frame:?}");
+        assert!(frame.ends_with("\x1b[2;3H") || frame.contains("n5"), "{frame:?}");
+    }
+
+    #[test]
+    fn in_place_repaint_stays_cursor_addressed() {
+        let mut fr = FrameRenderer::new(10, 3);
+        fr.full_frame(&["a".into(), "b".into(), "c".into()]);
+        let frame = String::from_utf8_lossy(
+            &fr.diff_frame(&["a".into(), "B".into(), "c".into()]).unwrap(),
+        )
+        .to_string();
+        assert!(frame.contains("\x1b[2;1H"), "row 2 rewritten in place: {frame:?}");
+        assert!(!frame.contains("\r\n"), "no scrolling for an in-place change: {frame:?}");
     }
 
     #[test]

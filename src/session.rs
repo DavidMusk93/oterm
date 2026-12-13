@@ -581,21 +581,16 @@ impl TerminalSession {
     /// client still gets colours and attributes; the re-wrap is SGR-aware.
     pub fn capture_logical_lines(&self, max_history: usize) -> Option<Vec<String>> {
         let (sock, tname) = (self.tmux_socket.as_deref()?, self.tmux_session.as_deref()?);
-        let out = tmux_command()
-            .args([
-                "-L",
-                sock,
-                "capture-pane",
-                "-p",
-                "-e",
-                "-J",
-                "-S",
-                &format!("-{max_history}"),
-                "-t",
-                tname,
-            ])
-            .output()
-            .ok()?;
+        let mut cmd = tmux_command();
+        cmd.args(["-L", sock, "capture-pane", "-p", "-e", "-J"]);
+        // 0 = visible screen only. A diff frame wants exactly that: a sliding
+        // `-S` window makes the captured list change in length as output flows,
+        // which defeats "the screen only moved up" detection and with it the
+        // mirror client's scrollback.
+        if max_history > 0 {
+            cmd.args(["-S", &format!("-{max_history}")]);
+        }
+        let out = cmd.args(["-t", tname]).output().ok()?;
         if !out.status.success() {
             return None;
         }

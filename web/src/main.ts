@@ -149,6 +149,18 @@ function normalizeSessionName(raw: string): string {
   return Array.from(collapsed).slice(0, RENAME_MAX_CHARS).join("").trim();
 }
 
+/**
+ * One session's terminal. `sid` is a mutable box: the boot view is created before
+ * the session list names the real id and is adopted by the first session, so the
+ * callbacks must read the id at call time instead of capturing it — a captured
+ * "" silently disabled every callback of that view (scroll state, input, resize).
+ */
+interface SessionViewEntry {
+  host: HTMLDivElement;
+  view: OtermView;
+  sid: { id: string };
+}
+
 class OtermApp {
   /**
    * Session isolation model
@@ -175,7 +187,7 @@ class OtermApp {
    * delta is appended to its existing buffer (no reset), and only a stale ring
    * collapses to a full snapshot.
    */
-  private views = new Map<string, { host: HTMLDivElement; view: OtermView }>();
+  private views = new Map<string, SessionViewEntry>();
   private viewOrder: string[] = [];
   private activeView: OtermView | null = null;
   private uiStates = new Map<string, SessionUiState>();
@@ -415,8 +427,9 @@ class OtermApp {
     host.dataset.session = id;
     host.classList.toggle("hidden", id !== (this.activeSessionId ?? ""));
     this.terminalMountEl.appendChild(host);
-    const view = new OtermView(host, this.createViewCallbacks(id));
-    this.views.set(id, { host, view });
+    const sid = { id };
+    const view = new OtermView(host, this.createViewCallbacks(sid));
+    this.views.set(id, { host, view, sid });
     this.activeView = view;
     this.touchViewOrder(id);
     this.trimViews();
@@ -434,6 +447,7 @@ class OtermApp {
     this.views.delete("");
     this.viewOrder = this.viewOrder.map((k) => (k === "" ? id : k));
     prov.host.dataset.session = id;
+    prov.sid.id = id; // callbacks follow the view to its real session
     this.views.set(id, prov);
   }
 
@@ -469,8 +483,8 @@ class OtermApp {
    * switch (an in-flight write, a resize observation firing while hidden, a
    * late scroll event) can never touch the session that is now on screen.
    */
-  private createViewCallbacks(sessionId: string): TerminalCallbacks {
-    const isActive = () => sessionId === this.activeSessionId;
+  private createViewCallbacks(sid: { id: string }): TerminalCallbacks {
+    const isActive = () => sid.id === this.activeSessionId;
     return {
       onInput: (data) => {
         if (!isActive()) return;
@@ -497,9 +511,9 @@ class OtermApp {
         }
       },
       onAck: (endSeq, byteCount) => {
-        this.lastSeqBySession.set(sessionId, endSeq);
+        this.lastSeqBySession.set(sid.id, endSeq);
         // One attachment per socket: only the attached session may ACK.
-        if (this.attachedSessionId === sessionId) this.queueAck(endSeq, byteCount);
+        if (this.attachedSessionId === sid.id) this.queueAck(endSeq, byteCount);
       },
       onOpenSearch: () => {
         if (isActive()) this.openSearch();
@@ -534,7 +548,7 @@ class OtermApp {
           if (this.copyFabTimer !== null) window.clearTimeout(this.copyFabTimer);
           this.copyFabTimer = window.setTimeout(() => {
             this.copyFabTimer = null;
-            const v = this.viewById(sessionId);
+            const v = this.viewById(sid.id);
             if (!v || !v.term.hasSelection()) this.btnCopySelection.classList.add("hidden");
           }, 16000);
         }
@@ -1120,6 +1134,16 @@ class OtermApp {
       if (!window.matchMedia("(pointer: coarse)").matches) {
         this.view.focus();
       }
+    });
+    document.getElementById("btn-sticky-page-up")!.addEventListener("click", (e) => {
+      e.preventDefault();
+      this.touchScroll?.cancelScroll();
+      this.view.scrollPage(-1);
+    });
+    document.getElementById("btn-sticky-page-down")!.addEventListener("click", (e) => {
+      e.preventDefault();
+      this.touchScroll?.cancelScroll();
+      this.view.scrollPage(1);
     });
     document.getElementById("btn-sticky-prev")!.addEventListener("click", () => {
       this.view.jumpPrevCommand();

@@ -1193,9 +1193,11 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                 if !dirty {
                     continue;
                 }
-                // A full frame carries scrollback, so it needs more logical lines
-                // than the visible screen; a diff only has to reflow what it shows.
-                let history = if full { 400 } else { (rows * 2).max(80) };
+                // A full frame carries scrollback (400 logical lines). Later
+                // frames need enough window for the line count to grow
+                // monotonically across a tick, otherwise "content scrolled up"
+                // is undetectable and the mirror client keeps no history.
+                let history = if full { 400 } else { 700 };
                 let lines = tokio::task::spawn_blocking(move || sess.capture_logical_lines(history))
                     .await
                     .ok()
@@ -1207,6 +1209,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                     continue;
                 };
                 m.dirty = false;
+                m.frame.set_capture_cap(history);
                 let bytes = if full {
                     m.full = false;
                     m.frame.full_frame(&lines)
