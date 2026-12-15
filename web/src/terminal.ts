@@ -251,6 +251,11 @@ export class OtermView {
   private readonly coarsePointer = window.matchMedia("(pointer: coarse)").matches;
   private writeQueue: Array<{ data: Uint8Array; endSeq: bigint; totalBytes: number; isLast: boolean }> = [];
   private adoptingGrid = false;
+  /// Keyboard-closed container box for the current width (touch devices only).
+  /// The soft keyboard and the mobile URL bar shrink only the VISIBLE area;
+  /// the session grid is the window's stable geometry, so neither the PTY nor
+  /// a mirror renderer is renegotiated on every keyboard/URL-bar toggle.
+  private stableBox = { width: 0, height: 0 };
   private inFlightWrites = 0;
   /// Monotonic epoch bumped on every session switch so callbacks from an
   /// outgoing session's in-flight `term.write()` never fire for the new tab.
@@ -1032,15 +1037,16 @@ export class OtermView {
    */
   public fitFontToGrid(cols: number): void {
     const rect = this.container.getBoundingClientRect();
+    const box = this.stableBoxOf(rect);
     const cell = this.cellCssSize();
-    if (!cell || rect.width <= 0 || rect.height <= 0) return;
+    if (!cell || rect.width <= 0 || box.height <= 0) return;
     const rows = Math.max(1, this.term.rows);
     const current = this.term.options.fontSize || this.preferredFontSize;
     // Cell size tracks the font size linearly for one stack; measure once.
     const widthPerPx = cell.width / Math.max(1, current);
     const heightPerPx = cell.height / Math.max(1, current);
-    const byWidth = rect.width / (widthPerPx * Math.max(2, cols));
-    const byHeight = rect.height / (heightPerPx * rows);
+    const byWidth = box.width / (widthPerPx * Math.max(2, cols));
+    const byHeight = box.height / (heightPerPx * rows);
     const floor = this.adoptFloorFont();
     const size = Math.max(floor, Math.min(FONT_SIZE_MAX, Math.floor(Math.min(byWidth, byHeight))));
     if (size !== this.term.options.fontSize) this.term.options.fontSize = size;
@@ -1081,6 +1087,38 @@ export class OtermView {
     return { cols: this.term.cols, rows: this.term.rows };
   }
 
+  /**
+   * The window's stable (keyboard-closed) box for the current width.
+   *
+   * On touch devices the visual viewport shrinks when the soft keyboard opens
+   * and when the browser's URL bar expands. Treating those transient heights as
+   * a geometry change is what made the phone terminal flip rows (and re-render
+   * the whole mirror frame, or resize the pane) on every keyboard toggle. The
+   * grid therefore locks to the largest height seen at this width and only
+   * recalibrates when the width changes (rotation) or the window grows.
+   * Desktop pointers keep the exact box: a dragged window is a real resize.
+   */
+  private stableBoxOf(rect: DOMRect): { width: number; height: number } {
+    if (!this.coarsePointer) return { width: rect.width, height: rect.height };
+    const s = this.stableBox;
+    if (s.width === 0 || Math.abs(rect.width - s.width) > 24) {
+      this.stableBox = { width: rect.width, height: rect.height };
+    } else if (rect.height > s.height) {
+      s.height = rect.height;
+    }
+    return this.stableBox;
+  }
+
+  /**
+   * Keyboard shrink keeps the grid; make sure the live bottom stays on screen
+   * when the human was already reading the bottom.
+   */
+  private keepCursorVisible(box: { height: number }, rect: DOMRect): void {
+    if (box.height <= rect.height + 1) return;
+    const b = this.term.buffer.active;
+    if (b.viewportY >= b.baseY) this.term.scrollToBottom();
+  }
+
   public scheduleFit(): void {
     if (this.resizeTimer !== null) {
       window.clearTimeout(this.resizeTimer);
@@ -1102,16 +1140,18 @@ export class OtermView {
     if (rect.width < 24 || rect.height < 24) {
       return { cols: this.term.cols, rows: this.term.rows };
     }
+    const box = this.stableBoxOf(rect);
     if (this.adoptingGrid) {
       return { cols: this.term.cols, rows: this.term.rows };
     }
     if (this.followingGrid) {
-      // The grid belongs to another viewer: never negotiate it locally, but the
-      // font must keep ALL of it visible whenever this window changes size.
+      // The grid belongs to the active window: never negotiate it locally, but
+      // the font must keep ALL of it visible whenever this window changes size.
       // Returning early here (the old behaviour) left a window that was made
       // narrower showing its left part only — every line silently lost its tail.
       this.fitFontToGrid(this.term.cols);
       if (!this.gridFitsContainer()) this.callbacks.onGridUnfit?.();
+      this.keepCursorVisible(box, rect);
       return { cols: this.term.cols, rows: this.term.rows };
     }
     if (this.term.options.fontSize !== this.preferredFontSize) {
@@ -1134,8 +1174,8 @@ export class OtermView {
       })._core;
       const cell = core?._renderService?.dimensions?.css?.cell;
       if (cell && cell.width > 0 && cell.height > 0) {
-        const targetCols = Math.max(2, Math.floor(rect.width / cell.width));
-        const targetRows = Math.max(1, Math.floor(rect.height / cell.height));
+        const targetCols = Math.max(2, Math.floor(box.width / cell.width));
+        const targetRows = Math.max(1, Math.floor(box.height / cell.height));
         if (this.term.cols !== targetCols || this.term.rows !== targetRows) {
           this.term.resize(targetCols, targetRows);
         }
@@ -1156,6 +1196,7 @@ export class OtermView {
       this.callbacks.onResize(cols, rows);
       this.callbacks.onLayoutChanged?.();
     }
+    this.keepCursorVisible(box, rect);
     return { cols, rows };
   }
 

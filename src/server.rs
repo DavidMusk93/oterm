@@ -23,7 +23,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
@@ -54,6 +54,9 @@ pub struct AppState {
     /// Fan-out of session metadata changes (currently renames) so every open tab
     /// converges immediately instead of re-polling `/api/sessions`.
     pub session_events: broadcast::Sender<SessionInfo>,
+    /// Source of connection ids (never 0): identifies the active window that
+    /// owns a session grid (see `OP_ACTIVATE`).
+    pub next_client_id: Arc<AtomicU64>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -154,6 +157,7 @@ pub async fn run_server(args: ServeArgs) -> anyhow::Result<()> {
         hostname,
         account,
         session_events,
+        next_client_id: Arc::new(AtomicU64::new(1)),
         upgrade,
     };
 
@@ -682,22 +686,41 @@ struct MirrorState {
 struct ClientGuard {
     session: Arc<TerminalSession>,
     events: broadcast::Sender<SessionInfo>,
+    /// This connection's id: the session's grid owner when `OP_ACTIVATE` named it.
+    client_id: u64,
+    /// Set when this connection re-attaches to the SAME session it owns: the
+    /// active-window role survives a re-attach on the same socket (no transient
+    /// `active_client = 0` broadcast that would look like the owner left).
+    keep_active: bool,
 }
 
 impl ClientGuard {
-    fn new(session: Arc<TerminalSession>, events: broadcast::Sender<SessionInfo>) -> Self {
+    fn new(session: Arc<TerminalSession>, events: broadcast::Sender<SessionInfo>, client_id: u64) -> Self {
         session.inc_clients();
-        Self { session, events }
+        Self { session, events, client_id, keep_active: false }
     }
 }
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
+        // A closed connection must not keep owning a grid nobody is driving:
+        // release only if it still owns it (a newer active window keeps its own).
+        if !self.keep_active {
+            self.session.clear_active_client(self.client_id);
+        }
         self.session.dec_clients();
-        // Viewer count changed: remaining clients learn it via OP_SESSION
-        // (their sole-viewer auto-fit depends on an accurate count).
+        // Viewer count (and possibly active owner) changed: remaining clients
+        // learn it via OP_SESSION (their passive/follow state depends on it).
         let _ = self.events.send(self.session.info());
     }
+}
+
+/// The one copy of `info` that may carry `active = true`: the copy sent to the
+/// active connection itself. Shared structs stay unpersonalized, so a broadcast
+/// cannot tell another viewer that it owns the grid.
+fn personalize(mut info: SessionInfo, client_id: u64) -> SessionInfo {
+    info.active = client_id != 0 && info.active_client == client_id;
+    info
 }
 
 enum BgMsg {
@@ -709,6 +732,10 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let mut attached: Option<ClientGuard> = None;
+    // One identity per WebSocket connection (never 0). Re-attaching to a session
+    // on the same socket (mirror exit, reconnect of a session switch) keeps the
+    // active-window role; ownership follows the device, not the attach.
+    let client_id: u64 = state.next_client_id.fetch_add(1, Ordering::Relaxed);
     let mut pty_rx: Option<broadcast::Receiver<crate::session::OutputChunk>> = None;
     let mut block_rx: Option<broadcast::Receiver<crate::blocks::BlockEvent>> = None;
     let mut sent_seq: u64 = 0;
@@ -815,7 +842,15 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                     continue;
                                 };
 
-                                // Detach previous if switching tabs on same socket
+                                // Detach previous if switching tabs on same socket.
+                                // Re-attaching to the SAME session keeps the
+                                // active-window role: dropping the old guard must
+                                // not look like "the owner left".
+                                if let Some(prev) = attached.as_mut() {
+                                    prev.keep_active =
+                                        prev.session.id == req.session_id
+                                            && prev.session.active_client() == client_id;
+                                }
                                 drop(attached.take());
                                 // The grid belongs to the session: decided at
                                 // creation, changed only by explicit RESIZE.
@@ -837,10 +872,39 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                 let guard = ClientGuard::new(
                                     Arc::clone(&sess),
                                     state.session_events.clone(),
+                                    client_id,
                                 );
 
+                                // Mirror mode: this client cannot show the pane's
+                                // grid, so it gets the pane re-rendered at its own
+                                // size instead of the shared byte stream. The pane
+                                // is NOT resized — the other devices are untouched.
+                                //
+                                // Sent BEFORE the session frame: the client must
+                                // know which rendering it is in when it processes
+                                // the geometry (a mirror never adopts the pane's
+                                // grid, a follower does).
+                                let wants_render =
+                                    req.render == Some(true) && guard.session.can_render_per_client();
+                                // Always answer, so the client's optimistic mirror
+                                // flag is corrected (a non-tmux session cannot be
+                                // re-rendered and falls back to the byte stream).
+                                // `nonce` echoes the attach that asked, so a late
+                                // answer from a superseded attach is ignored.
+                                let mode = encode_json_frame(
+                                    OP_RENDER,
+                                    &RenderModePayload {
+                                        enabled: wants_render,
+                                        cols: req.cols.max(2),
+                                        rows: req.rows.max(1),
+                                        nonce: req.nonce,
+                                    },
+                                );
+                                if ws_tx.send(Message::Binary(mode)).await.is_err() {
+                                    break;
+                                }
                                 let info = sess.info();
-                                let info_frame = encode_json_frame(OP_SESSION, &info);
+                                let info_frame = encode_json_frame(OP_SESSION, &personalize(info.clone(), client_id));
                                 if ws_tx.send(Message::Binary(info_frame)).await.is_err() {
                                     break;
                                 }
@@ -850,29 +914,9 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                 }
                                 block_rx = Some(brx);
                                 // Viewer count changed: broadcast so every client
-                                // learns the new count (sole-viewer auto-fit).
+                                // learns the new count.
                                 let _ = state.session_events.send(info.clone());
 
-                                // Mirror mode: this client cannot show the pane's
-                                // grid, so it gets the pane re-rendered at its own
-                                // size instead of the shared byte stream. The pane
-                                // is NOT resized — the other devices are untouched.
-                                let wants_render =
-                                    req.render == Some(true) && guard.session.can_render_per_client();
-                                // Always answer, so the client's optimistic mirror
-                                // flag is corrected (a non-tmux session cannot be
-                                // re-rendered and falls back to the byte stream).
-                                let mode = encode_json_frame(
-                                    OP_RENDER,
-                                    &RenderModePayload {
-                                        enabled: wants_render,
-                                        cols: req.cols.max(2),
-                                        rows: req.rows.max(1),
-                                    },
-                                );
-                                if ws_tx.send(Message::Binary(mode)).await.is_err() {
-                                    break;
-                                }
                                 if wants_render {
                                     let cols = req.cols.max(2);
                                     let rows = req.rows.max(1);
@@ -956,6 +1000,11 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                             Ok(ClientFrame::Input(bytes)) => {
                                 let _ = state.auth.touch(&auth_token);
                                 if let Some(guard) = &attached {
+                                    // Typing IS operating this device: the device
+                                    // that just sent input owns the grid baseline.
+                                    if guard.session.set_active_client(client_id) {
+                                        let _ = state.session_events.send(guard.session.info());
+                                    }
                                     if bytes.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0x03) {
                                         guard.session.invalidate_context_cache();
                                     }
@@ -965,6 +1014,17 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                             Ok(ClientFrame::Activity) => {
                                 let _ = state.auth.touch(&auth_token);
                             }
+                            Ok(ClientFrame::Activate) => {
+                                let _ = state.auth.touch(&auth_token);
+                                if let Some(guard) = &attached {
+                                    // Explicit claim by the device the human just
+                                    // operated: it becomes the grid baseline and
+                                    // every peer is told its role immediately.
+                                    if guard.session.set_active_client(client_id) {
+                                        let _ = state.session_events.send(guard.session.info());
+                                    }
+                                }
+                            }
                             Ok(ClientFrame::Resize { cols, rows }) => {
                                 if let Some(m) = mirror.as_mut() {
                                     // Mirror geometry changed (rotation, keyboard):
@@ -973,7 +1033,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                     m.full = true;
                                     m.dirty = true;
                                     if let Some(guard) = &attached {
-                                        let info = guard.session.info();
+                                        let info = personalize(guard.session.info(), client_id);
                                         let _ = ws_tx
                                             .send(Message::Binary(encode_json_frame(OP_SESSION, &info)))
                                             .await;
@@ -981,6 +1041,20 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                     continue;
                                 }
                                 if let Some(guard) = &attached {
+                                    // The grid belongs to the active window. A
+                                    // passive follower must never reflow the
+                                    // session under it, so a stray RESIZE is
+                                    // answered with the authoritative geometry
+                                    // instead of being applied.
+                                    let owner = guard.session.active_client();
+                                    if owner != 0 && owner != client_id {
+                                        let info = personalize(guard.session.info(), client_id);
+                                        let frame = encode_json_frame(OP_SESSION, &info);
+                                        if ws_tx.send(Message::Binary(frame)).await.is_err() {
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     let sess_r = Arc::clone(&guard.session);
                                     let changed = tokio::task::spawn_blocking(move || {
                                         sess_r.resize(cols, rows).unwrap_or(false)
@@ -988,7 +1062,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
                                     .await
                                     .unwrap_or(false);
                                     let info = guard.session.info();
-                                    let frame = encode_json_frame(OP_SESSION, &info);
+                                    let frame = encode_json_frame(OP_SESSION, &personalize(info.clone(), client_id));
                                     if ws_tx.send(Message::Binary(frame)).await.is_err() {
                                         break;
                                     }
@@ -1349,6 +1423,8 @@ async fn handle_ws(socket: WebSocket, state: AppState, auth_token: String) {
             ev = session_events_rx.recv(), if session_events_open => {
                 match ev {
                     Ok(info) => {
+                        // Personalize: only the active connection sees `active`.
+                        let info = personalize(info, client_id);
                         let frame = encode_json_frame(OP_SESSION, &info);
                         if ws_tx.send(Message::Binary(frame)).await.is_err() {
                             break;

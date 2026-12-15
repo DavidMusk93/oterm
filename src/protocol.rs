@@ -10,6 +10,9 @@ pub const OP_ATTACH: u8 = 0x05;
 pub const OP_ACTIVITY: u8 = 0x06;
 pub const OP_COMPLETE_REQ: u8 = 0x07;
 pub const OP_CMD_RECORD: u8 = 0x08;
+/// Client -> server: "the human is operating THIS device" — this connection
+/// claims the session's grid baseline (the active-window policy).
+pub const OP_ACTIVATE: u8 = 0x09;
 
 // Server -> Client opcodes
 pub const OP_OUTPUT: u8 = 0x11;
@@ -43,6 +46,10 @@ pub struct AttachPayload {
     /// Requested by a device whose screen cannot show the pane's grid.
     #[serde(default)]
     pub render: Option<bool>,
+    /// Monotonic client-side attach counter, echoed in `OP_RENDER` so a late
+    /// answer to a superseded attach cannot flip the current render mode.
+    #[serde(default)]
+    pub nonce: u32,
 }
 
 /// Payload of `OP_RENDER`: whether this connection is in mirror mode, and the
@@ -52,6 +59,8 @@ pub struct RenderModePayload {
     pub enabled: bool,
     pub cols: u16,
     pub rows: u16,
+    /// Echo of `AttachPayload::nonce`.
+    pub nonce: u32,
 }
 
 fn default_cols() -> u16 {
@@ -78,6 +87,19 @@ pub struct SessionInfo {
     pub created_at_ms: u64,
     pub clients: usize,
     pub end_seq: u64,
+    /// Id of the connection that currently owns the session grid: the device
+    /// the human is operating (focus / recent input). 0 = nobody declared yet.
+    #[serde(default)]
+    pub active_client: u64,
+    /// Personalized per connection by the server: true only in the copy sent
+    /// to the active connection. Omitted when false (broadcasts, HTTP lists),
+    /// so it never leaks one viewer's identity into another viewer's view.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub active: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -129,6 +151,7 @@ pub enum ClientFrame {
     Ping { client_ts_ms: u64 },
     Attach(AttachPayload),
     Activity,
+    Activate,
     CompleteReq(CompleteReqPayload),
     CmdRecord(CmdRecordPayload),
 }
@@ -170,6 +193,7 @@ pub fn decode_client_frame(mut data: Bytes) -> Result<ClientFrame, String> {
             Ok(ClientFrame::Attach(payload))
         }
         OP_ACTIVITY => Ok(ClientFrame::Activity),
+        OP_ACTIVATE => Ok(ClientFrame::Activate),
         OP_COMPLETE_REQ => {
             let payload: CompleteReqPayload = serde_json::from_slice(&data)
                 .map_err(|e| format!("invalid complete_req json: {e}"))?;
@@ -247,6 +271,38 @@ mod tests {
             decode_client_frame(act).unwrap(),
             ClientFrame::Activity
         ));
+
+        let claim = Bytes::from_static(&[OP_ACTIVATE]);
+        assert!(matches!(
+            decode_client_frame(claim).unwrap(),
+            ClientFrame::Activate
+        ));
+    }
+
+    #[test]
+    fn session_info_personalizes_active_flag() {
+        let info = SessionInfo {
+            id: "s1".into(),
+            name: "web".into(),
+            name_rev: 1,
+            cols: 120,
+            rows: 40,
+            alive: true,
+            exit_code: None,
+            created_at_ms: 1,
+            clients: 2,
+            end_seq: 9,
+            active_client: 7,
+            active: false,
+        };
+        // Broadcast shape: no `active` key unless this copy is for the owner.
+        let passive = serde_json::to_value(&info).unwrap();
+        assert!(passive.get("active").is_none());
+        assert_eq!(passive["active_client"], 7);
+        let mut mine = info.clone();
+        mine.active = true;
+        let owned = serde_json::to_value(&mine).unwrap();
+        assert_eq!(owned["active"], true);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 import {
   decodeServerFrame,
   encodeAck,
+  encodeActivate,
   encodeActivity,
   encodeAttach,
   encodeCmdRecord,
@@ -37,6 +38,9 @@ const WS_CLOSE_AUTH_EXPIRED = 4401;
 const PING_INTERVAL_MS = 10_000;
 const PONG_TIMEOUT_MS = 5_000;
 const ACTIVITY_THROTTLE_MS = 2_000;
+/// Minimum spacing between active-window claims (a gesture burst or a focus storm
+/// must not turn into a stream of OP_ACTIVATE frames).
+const ACTIVATE_MIN_INTERVAL_MS = 300;
 const ACK_COALESCE_MS = 80;
 const ACK_IMMEDIATE_BYTES = 32 * 1024;
 const PENDING_INPUT_MAX_BYTES = 2048;
@@ -249,7 +253,17 @@ class OtermApp {
   private lastCtx = { cwd: "", branch: "", proc: "" };
   private warpDraftBySession = new Map<string, string>();
   private sheetOpen = false;
-  private soleViewerProbe: Promise<void> | null = null;
+  /// True while this connection is the session's ACTIVE WINDOW: the device the
+  /// human is operating (focus / recent input). Only the active window owns the
+  /// grid (its stable, keyboard-closed geometry); peers follow passively (font
+  /// fit) or mirror-render. Assigned by the server's personalized `session` frame.
+  private activeClient = false;
+  /// Throttle for repeated activation claims (gesture bursts, focus churn).
+  private lastActivateSentAt = 0;
+  /// True once this connection has declared itself active for the current
+  /// session; internal re-attaches (mirror toggle, grid resync) are not a new
+  /// "human opened this window" event and must not steal the role back.
+  private activeDeclaredOnConnection = false;
   /// True while the server renders this session for THIS screen's grid (mirror
   /// mode): the local grid is authoritative, the pane's grid is irrelevant, and
   /// this client never negotiates it. Set by the server's `render` frame.
@@ -262,6 +276,12 @@ class OtermApp {
   private mirrorRefused = false;
   /// True when the attach that is in flight asked for mirror mode.
   private mirrorAsked = false;
+  /// Monotonic attach counter echoed in `render` frames, so a late answer from a
+  /// superseded attach can never flip the current render mode.
+  private attachNonce = 0;
+  /// Last pane grid the server reported (kept even when the session list has
+  /// not loaded yet, which is the case right after a reload).
+  private paneCols = 0;
   private unfitTimer: number | null = null;
   /// Grid key already warned about, so a clipped very wide grid tells the human
   /// once per geometry instead of on every session frame.
@@ -502,10 +522,14 @@ class OtermApp {
         ) {
           return;
         }
+        // The grid belongs to the active window: a passive follower's local dims
+        // are not the pane's geometry, so its fit must never be sent as RESIZE.
+        // (Mirror clients DO send RESIZE — it is their own render grid.)
+        if (this.followingPane && !this.mirrorMode) return;
         const size = `${cols}x${rows}`;
         if (size === this.lastSentSize) return;
         this.lastSentSize = size;
-        this.claimedGridSize = size;
+        if (!this.mirrorMode) this.claimedGridSize = size;
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
           this.ws.send(encodeResize(cols, rows));
         }
@@ -916,15 +940,14 @@ class OtermApp {
     window.addEventListener("online", ensureConnected);
     window.addEventListener("focus", () => {
       ensureConnected();
-      // NOTE: no grid reclaim on focus. Merely opening/focusing this
-      // device must not resize the session out from under another
-      // device's screen (see onSessionInfo).
+      // Focusing a window means the human is now operating THIS device: claim
+      // the grid baseline (the other device drops to a passive follower).
+      if (this.isFocusedVisible()) this.declareActive(true);
     });
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         ensureConnected();
-        // Nothing to do about the grid here: it is never negotiated while
-        // another device may be attached (see onSessionInfo).
+        if (this.isFocusedVisible()) this.declareActive(true);
         // WebGL contexts can be dropped while backgrounded: re-acquire and
         // repaint instead of leaving a blank or DOM-rendered grid behind.
         this.view?.handleVisibility(true);
@@ -1185,6 +1208,9 @@ class OtermApp {
     this.sizeBadge.style.cursor = "pointer";
     // The ONLY path that resizes a session from the browser: an explicit choice.
     this.sizeBadge.addEventListener("click", () => {
+      // An explicit tap is operating this device: claim the grid baseline first,
+      // so the server accepts the RESIZE that follows.
+      this.declareActive(true);
       if (this.mirrorMode) {
         // Stop being a mirror and take the pane's grid instead.
         this.claimAfterMirror = true;
@@ -1458,6 +1484,17 @@ class OtermApp {
     window.addEventListener("touchstart", onUserEvent, { capture: true, passive: true });
     window.addEventListener("paste", onUserEvent, { capture: true });
     document.addEventListener("selectionchange", onUserEvent);
+
+    // Real interaction events also declare this device the ACTIVE WINDOW (grid
+    // baseline). pointermove/wheel only keep the auth lock alive: merely hovering
+    // an idle window is not operating it.
+    const onOperate = () => {
+      if (!this.authenticated) return;
+      this.declareActive(true);
+    };
+    window.addEventListener("keydown", onOperate, { capture: true });
+    window.addEventListener("pointerdown", onOperate, { capture: true, passive: true });
+    window.addEventListener("touchstart", onOperate, { capture: true, passive: true });
   }
 
   private recordUserActivity(sentViaInput: boolean): void {
@@ -1953,6 +1990,9 @@ class OtermApp {
     );
 
     this.attachedSessionId = null;
+    // Switching tabs is an explicit operation on this device: the incoming
+    // session may declare itself the active window again (new tab = new arrival).
+    this.activeDeclaredOnConnection = false;
     this.resetPendingAck();
     this.pendingInputs = [];
     this.pendingInputBytes = 0;
@@ -2104,41 +2144,72 @@ class OtermApp {
   }
 
   /**
-   * Applies the session's authoritative geometry.
+   * Applies the session's authoritative state: geometry AND the active-window
+   * role (`info.active`, personalized by the server for this connection).
    *
-   * A tmux session has exactly ONE grid, and the byte stream is authored for it.
-   * A client that keeps its own viewport-derived grid re-wraps those bytes, which
-   * is the root of half-split CJK glyphs, duplicated rows and stray spaces when
-   * two devices (phone 43x28, desktop 156x38) are attached at the same time.
-   *
-   * So: adopt the pane's grid, scale the font to fit, and — when the *columns*
-   * changed, i.e. the wrap layout changed — throw away the locally reflowed
-   * buffer and take the server's authoritative screen instead of trusting
-   * xterm's own reflow (which never matches tmux's).
+   * Policy — the ACTIVE WINDOW is the grid baseline: the device the human is
+   * operating (focus / recent input) owns the session's grid, using its own
+   * stable (keyboard-closed) window geometry. Every other attached device is a
+   * passive follower: it adopts the active grid and scales its font, or asks
+   * the server to mirror-render for its own screen when the grid cannot be
+   * shown at all. A passive device never negotiates the pane's grid — only an
+   * explicit claim (focus, input, size-badge tap) moves ownership, and the
+   * server fans the new owner out to everyone.
    */
   private onSessionInfo(info: SessionInfo): void {
     if (info.id !== this.activeSessionId) return;
+    const firstReply = this.attachedSessionId !== info.id;
     this.attachedSessionId = info.id;
     // Input typed before the attach was acknowledged is only now deliverable.
     this.flushPendingInputs();
     const cur = this.view.gridSize();
     const cols = info.cols ?? cur.cols;
     const rows = info.rows ?? cur.rows;
+    // Which device the human is operating — authoritative per connection.
+    this.activeClient = info.active === true;
+    this.paneCols = info.cols ?? this.paneCols;
     this.lastGridCols = cols;
     this.lastSentSize = `${cols}x${rows}`;
     if (this.claimAfterMirror) {
       // The human tapped the size badge while mirroring: leave mirror mode and
-      // take the pane's grid for this screen (the one explicit resize path).
+      // take this screen's grid (the one explicit resize path).
       this.claimAfterMirror = false;
       this.fitSessionToScreen();
       return;
     }
+
+    if (this.activeClient) {
+      // Active window: its stable window geometry IS the session grid.
+      if (this.mirrorMode) {
+        // An active device never renders mirrored: claim its own grid instead.
+        this.mirrorRefused = false;
+        this.claimAfterMirror = true;
+        this.mirrorMode = false;
+        this.attachActiveSession(false);
+        return;
+      }
+      this.followingPane = false;
+      this.view.setFollowingPane(false);
+      this.sizeBadge.classList.remove("claimable", "grid-clipped");
+      this.gridWarnKey = "";
+      const size = `${cols}x${rows}`;
+      if (this.claimedGridSize !== size || cur.cols !== cols || cur.rows !== rows) {
+        this.fitSessionToScreen();
+      } else {
+        this.sizeBadge.textContent = size;
+      }
+      return;
+    }
+
+    // Passive: someone else is the active window (or nobody claimed yet). Never
+    // renegotiate the grid here — adopt the pane's geometry and scale the font,
+    // or mirror-render for this screen when the grid cannot be shown.
     if (this.mirrorMode) {
       // The server is rendering for our grid: the pane's geometry must not be
       // adopted, and typing/resizing must never be turned into a claim.
       if (this.view.canDisplayGrid(cols)) {
-        // This screen grew (rotation, resized window): stop mirroring and rejoin
-        // the shared stream as a normal follower.
+        // This screen grew (rotation, resized window): rejoin the shared stream
+        // as a passive follower.
         this.mirrorMode = false;
         this.attachActiveSession(false);
         return;
@@ -2149,60 +2220,25 @@ class OtermApp {
       this.sizeBadge.classList.remove("grid-clipped");
       this.sizeBadge.classList.add("claimable");
       this.gridWarnKey = "";
-      return;
-    }
-    this.sizeBadge.textContent = `${cols}×${rows}`;
-
-    if (cols === cur.cols && rows === cur.rows) {
-      // Dimensions match — but dimensions alone don't say who owns the
-      // grid. Only clear following when WE authored this geometry (we
-      // sent it as RESIZE). If another device's grid merely equals our
-      // current term size (e.g. right after adoptGrid), following must
-      // stay sticky: otherwise the next keyboard-open fitNow would emit
-      // a RESIZE and reflow the session under the other device.
-      if (this.claimedGridSize === `${cols}x${rows}`) {
-        this.followingPane = false;
-        this.view.setFollowingPane(false);
-        this.sizeBadge.classList.remove("claimable");
-      } else if (this.followingPane && (info.clients ?? 99) <= 1) {
-        // Sole viewer: nobody else to disturb, so fill this window with our own
-        // grid (no blank space, no clipping). This is the only automatic resize
-        // left, and it can never fight another device because there is none.
-        void this.confirmSoleViewerThenFit();
-      } else if (this.followingPane && !this.view.canDisplayGrid(cols)) {
-        // Following a grid this screen cannot show at any legible font (the
-        // window was made narrower, say). Never resize the session for that —
-        // switch to per-client rendering instead, and only fall back to the
-        // amber badge if the server cannot render this session.
-        if (this.requestMirrorOrWarn(cols)) return;
-      } else {
-        this.gridWarnKey = "";
-      }
+      this.declareOnAttachIfFocused(firstReply, info);
       return;
     }
 
-    // Another client owns this grid: adopt it passively. We deliberately do NOT
-    // reclaim on focus/typing/tap — merely opening or using this device must not
-    // resize the session out from under the other device (tmux reflow is lossy;
-    // their layout and scroll state would be destroyed). Reclaim paths: explicit
-    // size-badge tap, becoming sole viewer, or a grid this screen cannot show.
-    if ((info.clients ?? 99) <= 1) {
-      // Advertised as sole viewer. The `clients` field rides a broadcast that is
-      // generated before our own ATTACH increments it, so a freshly connected
-      // second device can see `clients=1` and then resize the session out from
-      // under the first one — the "opening the phone broke my desktop" bug.
-      // Confirm against the authoritative session list first.
-      void this.confirmSoleViewerThenFit();
-      return;
-    }
-    if (this.view.canDisplayGrid(cols)) this.sizeBadge.classList.remove("grid-clipped");
     if (!this.view.canDisplayGrid(cols)) {
-      // Another device owns a grid this screen cannot show at any legible font.
-      // Adopting it would clip the right-hand columns; resizing would reflow the
-      // other device. Ask the server to render for THIS grid instead (mirror
-      // mode): nobody is disturbed and nothing is lost.
-      if (this.requestMirrorOrWarn(cols)) return;
+      // The active window owns a grid this screen cannot show at any legible
+      // font: mirror-render for this screen instead of clipping or reflowing
+      // the active window's session.
+      if (this.requestMirrorOrWarn(cols)) {
+        this.declareOnAttachIfFocused(firstReply, info);
+        return;
+      }
+    } else {
+      this.sizeBadge.classList.remove("grid-clipped");
     }
+
+    // Adopt the active window's grid as a passive follower. Matching dimensions
+    // do NOT make this device the owner: only an explicit claim does, and the
+    // server then names us active. Adopting also re-fits the font.
     const colsChanged = cols !== cur.cols;
     if (colsChanged) this.bufferTrusted = false;
     this.localEcho?.clear();
@@ -2210,7 +2246,7 @@ class OtermApp {
     this.followingPane = true;
     this.view.setFollowingPane(true);
     // Surface the explicit claim affordance (hidden on phones otherwise):
-    // tapping the badge fits the session to THIS screen, by choice.
+    // tapping the badge makes THIS device the active window and fits the session.
     this.sizeBadge.classList.add("claimable");
     // Stash reading position BEFORE adoptGrid's local reflow rewrites it:
     // the resync snapshot must land where the user was scrolled.
@@ -2220,17 +2256,34 @@ class OtermApp {
       this.attachGrid(cols, rows, 0n);
     }
     this.sizeBadge.textContent = `${this.view.term.cols}×${this.view.term.rows}`;
+    this.declareOnAttachIfFocused(firstReply, info);
   }
 
   /**
-   * Claims this device's readable viewport as the active session grid.
-   * Reached only by explicit user action (size-badge tap) or automatically
-   * when this is the sole viewer (onSessionInfo) — never from focus,
-   * visibility, or input, so a second device opening cannot reflow the
-   * first device's screen.
+   * A focused, visible page declares itself the active window on its first
+   * attach reply, or when nobody owns the grid any more (the owner left).
+   * Internal re-attaches on the same connection (mirror toggle, grid resync)
+   * are NOT a new user arrival: they only claim if the grid became ownerless,
+   * otherwise a passive device would steal the role back on every mirror switch.
+   */
+  private declareOnAttachIfFocused(firstReply: boolean, info: SessionInfo): void {
+    if (!this.isFocusedVisible()) return;
+    const nobodyOwns = (info.active_client ?? 0) === 0;
+    if (!nobodyOwns && !(firstReply && !this.activeDeclaredOnConnection)) return;
+    this.activeDeclaredOnConnection = true;
+    this.declareActive(true);
+  }
+
+  /**
+   * Claims this device's stable window geometry as the session grid (the active
+   * window baseline). Reached when the server names this connection active, on
+   * an explicit size-badge tap, and on our own local geometry change.
    */
   private fitSessionToScreen(): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.activeSessionId) return;
+    // Explicit claim: OP_ACTIVATE must reach the server before the RESIZE that
+    // follows it on the same socket (a passive follower's RESIZE is refused).
+    this.declareActive(true);
     this.followingPane = false;
     this.sizeBadge.classList.remove("claimable");
     this.view.setFollowingPane(false);
@@ -2241,46 +2294,36 @@ class OtermApp {
     // would ever be sent and the pane stays mismatched forever. Send
     // explicitly — the server no-ops when the size already matches.
     const { cols, rows } = this.view.fitNow();
-    this.lastSentSize = `${cols}x${rows}`;
-    this.claimedGridSize = `${cols}x${rows}`;
-    this.ws.send(encodeResize(cols, rows));
-    this.sizeBadge.textContent = `${cols}×${rows}`;
+    const size = `${cols}x${rows}`;
+    this.claimedGridSize = size;
+    if (this.lastSentSize !== size) {
+      this.lastSentSize = size;
+      this.ws.send(encodeResize(cols, rows));
+    }
+    this.sizeBadge.textContent = size;
   }
 
   /**
-   * "I am the only viewer" must be confirmed before it is acted on.
-   *
-   * `SessionInfo.clients` travels in a broadcast that can be built *before* our
-   * own ATTACH increments the counter, so a device that just connected may see
-   * `clients = 1` while another device is in fact attached. Taking the grid on
-   * that frame is exactly how opening the phone used to reflow (tmux reflow is
-   * lossy) and wreck the desktop's layout and scroll position. `GET
-   * /api/sessions` is computed fresh on the server, so it is the only race-free
-   * answer to "am I alone?"; the fit is then idempotent (the server no-ops a
-   * RESIZE to the grid it already has).
+   * Declares this device the ACTIVE WINDOW of the attached session: the grid
+   * baseline. The server records the owner and fans the role out to every
+   * connection — peers drop to passive followers or mirror-render.
    */
-  private confirmSoleViewerThenFit(): void {
-    const sessionId = this.activeSessionId;
-    if (!sessionId || this.soleViewerProbe) return;
-    this.soleViewerProbe = (async () => {
-      try {
-        const resp = await fetch("./api/sessions", { cache: "no-store" });
-        if (!resp.ok) return;
-        const data = (await resp.json()) as { sessions?: SessionInfo[] };
-        const info = (data.sessions || []).find((s) => s.id === sessionId);
-        // Someone else is (or just became) attached: stay a follower. Their
-        // grid will arrive as a session frame; we never steal it here.
-        if (!info || (info.clients ?? 99) > 1) return;
-        if (this.activeSessionId !== sessionId || this.attachedSessionId !== sessionId) return;
-        this.fitSessionToScreen();
-      } catch {
-        // Network blip: keep following, the next session frame re-checks.
-      } finally {
-        this.soleViewerProbe = null;
-      }
-    })();
+  private declareActive(force = false): void {
+    if (!this.authenticated || !this.activeSessionId) return;
+    if (this.attachedSessionId !== this.activeSessionId) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.activeClient) return;
+    const now = Date.now();
+    if (!force && now - this.lastActivateSentAt < ACTIVATE_MIN_INTERVAL_MS) return;
+    this.lastActivateSentAt = now;
+    this.activeDeclaredOnConnection = true;
+    this.ws.send(encodeActivate());
   }
 
+  /** Focused + visible: the human is (or just was) operating this window. */
+  private isFocusedVisible(): boolean {
+    return document.visibilityState === "visible" && document.hasFocus();
+  }
   /**
    * Loads backend identity so several oterm instances are tellable apart in the
    * browser tab strip (e.g. `oterm · sg_d · term-2`).
@@ -2623,6 +2666,9 @@ class OtermApp {
       this.wsEverOpenedThisAttempt = true;
       this.reconnectAttempt = 0;
       this.setConnState("online");
+      // A new socket is a new server-side connection id: the active-window role
+      // must be negotiated again (attach reply), never inherited.
+      this.activeDeclaredOnConnection = false;
       this.attachActiveSession(false);
       this.flushPendingInputs();
       this.startHeartbeat();
@@ -2757,6 +2803,9 @@ class OtermApp {
           break;
         }
         case "render": {
+          // Ignore an answer to an attach we have already superseded (e.g. the
+          // render mode was re-negotiated before the first reply arrived).
+          if (frame.payload.nonce !== undefined && frame.payload.nonce !== this.attachNonce) break;
           // The server confirms whether this connection is mirrored.
           this.mirrorMode = frame.payload.enabled;
           // Only a refusal of an actual request counts (the server answers every
@@ -2950,8 +2999,16 @@ class OtermApp {
   /** Sends ATTACH with an explicit grid (used for adopting, not claiming). */
   private attachGrid(cols: number, rows: number, lastSeq: bigint): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.activeSessionId) return;
+    this.attachNonce = (this.attachNonce + 1) >>> 0;
     this.ws.send(
-      encodeAttach(this.activeSessionId, lastSeq, cols, rows, this.mirrorMode ? true : undefined)
+      encodeAttach(
+        this.activeSessionId,
+        lastSeq,
+        cols,
+        rows,
+        this.mirrorMode ? true : undefined,
+        this.attachNonce
+      )
     );
   }
 
@@ -2971,11 +3028,15 @@ class OtermApp {
     // reset here — it was restored from `uiStates` by the switch and a
     // reconnect must not flip a live TUI session's surface.
     this.attachedSessionId = null;
+    // Fresh attach = fresh connection id on the server: the active-window role
+    // arrives with the attach reply (`SessionInfo.active`), never carried over
+    // from the previous socket.
+    this.activeClient = false;
     // Mirror decision: the pane's grid comes from the session list (it is what
     // the PTY is currently laid out for). If this screen cannot show it, ask the
     // server to re-render at our own grid instead of adopting and mutating the
     // session — that is what keeps a phone from constraining a desktop.
-    const paneCols = this.activeSession()?.cols ?? 0;
+    const paneCols = this.activeSession()?.cols || this.paneCols;
     const wantRender = !this.claimAfterMirror && paneCols > 0 && !this.view.canDisplayGrid(paneCols);
     this.mirrorMode = wantRender;
     this.mirrorAsked = wantRender;
@@ -2991,7 +3052,17 @@ class OtermApp {
     // A mirror's byte offsets are synthetic and per-connection: always start at 0
     // so the first frame (a full screen) is applied to a clean terminal.
     const lastSeq = this.mirrorMode || forceFullSnapshot ? 0n : this.view.lastAppliedSeq;
-    this.ws.send(encodeAttach(this.activeSessionId, lastSeq, cols, rows, this.mirrorMode ? true : undefined));
+    this.attachNonce = (this.attachNonce + 1) >>> 0;
+    this.ws.send(
+      encodeAttach(
+        this.activeSessionId,
+        lastSeq,
+        cols,
+        rows,
+        this.mirrorMode ? true : undefined,
+        this.attachNonce
+      )
+    );
   }
 
   private submitWarpCommand(cmd: string): void {
@@ -3199,10 +3270,11 @@ class OtermApp {
     ) {
       this.touchScroll.returnToLive();
     }
-    // NOTE: input deliberately does not reclaim the grid (wheel reports
-    // included). Typing/scrolling on this device must not reflow the
-    // session under another device. Sole-viewer auto-fit and the
-    // explicit size badge are the only reclaim paths (onSessionInfo).
+    // NOTE: typing DOES claim the active-window role (the grid baseline) — the
+    // device the human is operating owns the grid; peers follow passively. The
+    // claim is sent before the input frame so ordering on this socket is
+    // ACTIVATE → INPUT → (if we were passive) RESIZE once the role lands.
+    this.declareActive();
     // Optimistic paint first: the glyph must appear now, not after the WAN RTT.
     this.localEcho?.onUserInput(data);
     this.autocomplete?.onUserInput();

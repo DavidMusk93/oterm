@@ -8,6 +8,8 @@ export const OP_ATTACH = 0x05;
 export const OP_ACTIVITY = 0x06;
 export const OP_COMPLETE_REQ = 0x07;
 export const OP_CMD_RECORD = 0x08;
+/** "The human is operating THIS device": claims the session's grid baseline. */
+export const OP_ACTIVATE = 0x09;
 
 export const OP_OUTPUT = 0x11;
 export const OP_SNAPSHOT = 0x12;
@@ -40,6 +42,10 @@ export interface SessionInfo {
   created_at_ms: number;
   clients: number;
   end_seq: number;
+  /** Connection id of the device that owns the grid ("active window"). 0 = none. */
+  active_client?: number;
+  /** Personalized by the server: true only in the copy sent to the owner. */
+  active?: boolean;
 }
 
 export interface CompletionItem {
@@ -99,6 +105,8 @@ export interface RenderModePayload {
   enabled: boolean;
   cols: number;
   rows: number;
+  /** Echo of the attach nonce that asked (stale replies are ignored). */
+  nonce?: number;
 }
 
 export type ServerFrame =
@@ -152,6 +160,10 @@ export function encodeActivity(): Uint8Array {
   return new Uint8Array([OP_ACTIVITY]);
 }
 
+export function encodeActivate(): Uint8Array {
+  return new Uint8Array([OP_ACTIVATE]);
+}
+
 export function encodeCompleteReq(seq: number, line: string): Uint8Array {
   const payload = textEncoder.encode(JSON.stringify({ seq, line }));
   const out = new Uint8Array(1 + payload.length);
@@ -178,7 +190,9 @@ export function encodeAttach(
    * instead of streaming bytes authored for the pane's grid. Used when this
    * screen cannot show that grid (see README: per-client rendering).
    */
-  render?: boolean
+  render?: boolean,
+  /** Attach counter, echoed by the server so superseded replies are ignored. */
+  nonce = 0
 ): Uint8Array {
   const json = JSON.stringify({
     session_id: sessionId,
@@ -186,6 +200,7 @@ export function encodeAttach(
     cols,
     rows,
     ...(render === undefined ? {} : { render }),
+    nonce,
   });
   const payload = textEncoder.encode(json);
   const out = new Uint8Array(1 + payload.length);

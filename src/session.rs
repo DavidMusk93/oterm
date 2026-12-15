@@ -64,6 +64,35 @@ impl SessionContext {
     }
 }
 
+/// Ownership of a session's grid: the connection id of the device the human
+/// is operating ("active window"). Only an explicit claim moves it; a closing
+/// connection releases it only if it still owns it.
+struct ActiveClient(AtomicU64);
+
+impl ActiveClient {
+    fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// Returns true when the owner changed (0 is not a valid client id).
+    fn set(&self, client: u64) -> bool {
+        client != 0 && self.0.swap(client, Ordering::SeqCst) != client
+    }
+
+    /// Releases ownership when `client` still owns it. Idempotent and
+    /// owner-checked, so a late drop from a former owner cannot clear the new
+    /// owner's grid.
+    fn clear(&self, client: u64) -> bool {
+        self.0
+            .compare_exchange(client, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn get(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 pub struct TerminalSession {
     pub id: String,
     name: RwLock<String>,
@@ -88,6 +117,9 @@ pub struct TerminalSession {
     bracketed_paste: AtomicBool,
     exit_code: Mutex<Option<i32>>,
     clients: AtomicUsize,
+    /// Connection id that currently owns this session's grid (the device the
+    /// human is operating — see `OP_ACTIVATE`). 0 = nobody declared yet.
+    active_client: ActiveClient,
     child_killer: Mutex<Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>>,
     cached_context: RwLock<Option<(Instant, SessionContext)>>,
 }
@@ -311,6 +343,7 @@ impl TerminalSession {
             bracketed_paste: AtomicBool::new(false),
             exit_code: Mutex::new(None),
             clients: AtomicUsize::new(0),
+            active_client: ActiveClient::new(),
             child_killer: Mutex::new(Some(killer)),
             cached_context: RwLock::new(None),
         });
@@ -412,6 +445,8 @@ impl TerminalSession {
             created_at_ms: self.created_at_ms,
             clients: self.clients.load(Ordering::SeqCst),
             end_seq,
+            active_client: self.active_client.get(),
+            active: false,
         }
     }
 
@@ -615,6 +650,20 @@ impl TerminalSession {
 
     pub fn client_count(&self) -> usize {
         self.clients.load(Ordering::SeqCst)
+    }
+
+    /// Marks `client` as the active window (the grid baseline).
+    pub fn set_active_client(&self, client: u64) -> bool {
+        self.active_client.set(client)
+    }
+
+    /// Releases ownership if `client` still owns it (connection closed).
+    pub fn clear_active_client(&self, client: u64) -> bool {
+        self.active_client.clear(client)
+    }
+
+    pub fn active_client(&self) -> u64 {
+        self.active_client.get()
     }
 
     /// Return cached shell context if fresh (within CONTEXT_CACHE_TTL), otherwise probe live.
@@ -1455,5 +1504,24 @@ mod tests {
         let out = normalize_session_name(&raw).unwrap();
         assert_eq!(out.chars().count(), MAX_SESSION_NAME_CHARS);
         assert!(!out.ends_with(' '));
+    }
+
+    #[test]
+    fn active_client_moves_only_on_claim_and_clears_only_for_its_owner() {
+        let owner = ActiveClient::new();
+        // 0 is not a valid client id: it can never become the owner.
+        assert!(!owner.set(0));
+        assert_eq!(owner.get(), 0);
+        assert!(owner.set(1));
+        // Re-claiming while owning is not a change (no broadcast storm).
+        assert!(!owner.set(1));
+        // A new device's claim moves ownership.
+        assert!(owner.set(2));
+        assert_eq!(owner.get(), 2);
+        // A stale drop from the former owner must not free the new owner's grid.
+        assert!(!owner.clear(1));
+        assert_eq!(owner.get(), 2);
+        assert!(owner.clear(2));
+        assert_eq!(owner.get(), 0);
     }
 }
