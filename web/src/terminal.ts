@@ -289,7 +289,17 @@ export class OtermView {
   /// Font size the visible grid had to shrink to (0 = preferred size is in use).
   private adoptedFontSize = 0;
   private pumpScheduled = false;
-  private dataEmittedSinceInput = false;
+  /// Bumped on every byte xterm.js hands to the PTY. Together with the text of
+  /// the last emission this lets the helper-textarea fallback decide, per input
+  /// event, whether xterm already delivered that text (see
+  /// hardenHelperTextarea). Content is compared, not just the counter: xterm
+  /// may legitimately emit once from keydown/keypress and again while handling
+  /// the same keystroke's `input` event, and the fallback must not add a third.
+  private dataSeq = 0;
+  /// `dataSeq` at the end of the previous keystroke/insertion — the baseline an
+  /// emission of the CURRENT keystroke is measured against.
+  private emitSeqSeen = 0;
+  private lastEmitText = "";
   private mobileKeyboardOpen = false;
   private suppressBlurSync = false;
   private lastOsc52Text = "";
@@ -357,7 +367,8 @@ export class OtermView {
     this.installKeyHandlers();
 
     this.term.onData((data) => {
-      this.dataEmittedSinceInput = true;
+      this.dataSeq++;
+      this.lastEmitText = data;
       const transformed = this.callbacks.transformStickyModifiers(data);
       this.callbacks.onInput(transformed);
     });
@@ -367,6 +378,8 @@ export class OtermView {
     });
 
     this.term.onBinary((data) => {
+      this.dataSeq++;
+      this.lastEmitText = data;
       this.callbacks.onInput(data);
     });
 
@@ -559,24 +572,49 @@ export class OtermView {
         });
       }
 
-      // Workaround for xterm.js 5.5.0 mobile CJK punctuation bug:
-      // Mobile Chinese keyboards often fire keydown(keyCode=229) followed by
-      // input(inputType="insertText", composed=true) WITHOUT compositionstart/end
-      // for full-width punctuation (，。！？；：“”（）【】《》、). xterm.js drops
-      // these because its _inputEvent checks `(!e.composed || !this._keyDownSeen)`.
-      // Reset the flag on keydown (NOT beforeinput, which fires AFTER keypress
-      // already emitted Space/ASCII!) and ONLY fall back for non-ASCII chars.
+      // ---- Soft-keyboard commit fallback (digits, letters, punctuation) ----
+      // xterm.js 5.5.0 only accepts a text commit in `_inputEvent` when
+      // `(!e.composed || !this._keyDownSeen)`. Any keyup that never fires (keys
+      // the IME owns, an abortive focus change, a tap the keyboard handles
+      // natively) leaves `_keyDownSeen` true for the rest of the session, and
+      // from then on every soft-keyboard commit
+      // — input(inputType="insertText", composed=true) with no keydown/keyup
+      // for that keystroke — is silently dropped. Measured on a phone-style
+      // event stream: digits, `#`, `，` all vanished; the same hole is what
+      // xterm's own CompositionHelper comment calls “a non-composition
+      // character (eg. numbers and punctuation) was pressed when the IME was
+      // active”. Until xterm fixes it, deliver the text ourselves whenever
+      // xterm did NOT deliver it for this insertion.
+      //
+      // Accounting: `dataSeq` counts xterm emissions and the keydown-capture
+      // baseline (`emitSeqSeen`) marks the start of the current keystroke, so
+      // “this keystroke was already delivered” means “xterm emitted this exact
+      // text since that baseline”. A plain counter comparison is not enough:
+      // xterm emits from keydown/keypress for desktop keys AND while handling
+      // the same keystroke's `input` event, and an unrelated emission (focus
+      // reports) must never suppress a soft-keyboard commit.
+      //
+      // The textarea is rewound to its value at keystroke start instead of
+      // being cleared (the old non-ASCII-only workaround cleared it): xterm's
+      // deferred CompositionHelper textarea-diff treats a shrinking value as
+      // Backspace and fired a DEL after every rescued character, so CJK
+      // punctuation arrived followed by a backspace.
       let composing = false;
+      let taValueAtKeydown = "";
       ta.addEventListener("compositionstart", () => {
         composing = true;
       });
       ta.addEventListener("compositionend", () => {
         composing = false;
       });
-      ta.addEventListener(
+      // Capture phase on the container: this runs BEFORE xterm's listener on
+      // the textarea, and the textarea value still holds the pre-insertion
+      // text (browsers insert it as part of the input event).
+      this.container.addEventListener(
         "keydown",
         () => {
-          this.dataEmittedSinceInput = false;
+          taValueAtKeydown = ta.value;
+          this.emitSeqSeen = this.dataSeq;
         },
         true
       );
@@ -584,17 +622,22 @@ export class OtermView {
         if (composing) return;
         const ie = ev as InputEvent;
         if (ie.isComposing) return;
-        if (
-          ie.data &&
-          /[^\x00-\x7f]/.test(ie.data) &&
-          (ie.inputType === "insertText" || ie.inputType === "insertFromComposition") &&
-          !this.dataEmittedSinceInput
-        ) {
-          const text = ie.data;
-          ta.value = "";
-          const transformed = this.callbacks.transformStickyModifiers(text);
-          this.callbacks.onInput(transformed);
+        const insert = ie.inputType === "insertText" || ie.inputType === "insertFromComposition";
+        const erase = ie.inputType === "deleteContentBackward";
+        if (!insert && !erase) return;
+        const data = erase ? "\x7f" : ie.data;
+        if (!data) return;
+        // xterm delivered exactly this for the current keystroke (from keydown,
+        // keypress or its own input handler): it owns the keystroke, never
+        // double-send.
+        if (this.dataSeq !== this.emitSeqSeen && this.lastEmitText === data) {
+          this.emitSeqSeen = this.dataSeq;
+          return;
         }
+        this.emitSeqSeen = this.dataSeq;
+        ta.value = taValueAtKeydown;
+        const transformed = this.callbacks.transformStickyModifiers(data);
+        this.callbacks.onInput(transformed);
       });
     }
   }
