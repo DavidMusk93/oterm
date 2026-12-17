@@ -256,6 +256,11 @@ export class OtermView {
   /// the session grid is the window's stable geometry, so neither the PTY nor
   /// a mirror renderer is renegotiated on every keyboard/URL-bar toggle.
   private stableBox = { width: 0, height: 0 };
+  /// Last container height seen (cached so the render path never forces layout).
+  private windowHeight = 0;
+  /// How far the painted grid is shifted up to keep the live prompt visible
+  /// while the container is shorter than the session grid (soft keyboard open).
+  private windowShift = 0;
   private inFlightWrites = 0;
   /// Monotonic epoch bumped on every session switch so callbacks from an
   /// outgoing session's in-flight `term.write()` never fire for the new tab.
@@ -387,7 +392,19 @@ export class OtermView {
       this.emitScrollState();
     });
 
-    this.resizeObserver = new ResizeObserver(() => this.scheduleFit());
+    // The render path re-anchors the visible window whenever the cursor or the
+    // reading position moves (see syncWindowAnchor); it is pure arithmetic off
+    // cached metrics, and it only touches the DOM when the shift changes.
+    this.term.onRender(() => this.syncWindowAnchor());
+
+    this.resizeObserver = new ResizeObserver(() => {
+      // The soft keyboard shrinks the container now, while the debounced fit
+      // waits ~320 ms for the animation to settle. Anchor immediately: for that
+      // window the prompt would otherwise sit outside the visible area.
+      this.windowHeight = this.container.getBoundingClientRect().height;
+      this.syncWindowAnchor();
+      this.scheduleFit();
+    });
     this.resizeObserver.observe(container);
     this.fitNow();
   }
@@ -1065,6 +1082,7 @@ export class OtermView {
     this.lastCols = this.term.cols;
     this.lastRows = this.term.rows;
     this.callbacks.onLayoutChanged?.();
+    this.syncWindowAnchor();
   }
 
   /**
@@ -1162,6 +1180,64 @@ export class OtermView {
     if (b.viewportY >= b.baseY) this.term.scrollToBottom();
   }
 
+  /**
+   * Keeps the live prompt inside the visible area when the grid is TALLER than
+   * the container (soft keyboard open, or the URL bar taking a bite).
+   *
+   * The session grid is this window's stable geometry: opening the keyboard
+   * never renegotiates the PTY (tmux reflow on every keyboard toggle is what
+   * mangles TUI panes), so the painted grid overflows the shrunken container.
+   * xterm anchors the rows to the container's TOP, so the overflow is clipped at
+   * the bottom — exactly the rows the human is typing on. The focused helper
+   * textarea (`cursorY` row) then lives hundreds of pixels below the visual
+   * viewport: Android can reveal nothing (no scrollable ancestor) so the typing
+   * line is simply invisible, and iOS pans the whole fixed layout up to bring
+   * the caret into view, dragging the prompt under the topbar while the header
+   * leaves the screen.
+   *
+   * So shift the painted grid up by its overflow instead, and clip the TOP: the
+   * visible window then ends with the live prompt just above the keyboard.
+   * Bounded to the live prompt row, so a short buffer keeps its rows at the top
+   * (no blank gap under the prompt). Flicking into history holds the current
+   * shift, because then the window's first rows are what the reader is looking
+   * at and the caret is not on screen to anchor to.
+   */
+  private syncWindowAnchor(containerHeight = this.windowHeight): void {
+    const screenEl = this.screenElement();
+    if (!screenEl) return;
+    const cell = this.cellCssSize();
+    const b = this.term.buffer.active;
+    let shift = 0;
+    if (cell && containerHeight > 0 && this.term.rows > 0) {
+      const overflow = this.term.rows * cell.height - containerHeight;
+      if (overflow > 0 && b.viewportY >= b.baseY) {
+        shift = Math.min(
+          Math.max(0, (b.cursorY + 1) * cell.height - containerHeight),
+          overflow
+        );
+      } else if (overflow > 0) {
+        // Reading history with the IME up: hold the last shift. Re-deriving it
+        // from the (now off-screen) caret would teleport the buffer by the whole
+        // grid overflow on the first line of a flick.
+        shift = Math.min(this.windowShift, overflow);
+      }
+    }
+    const rounded = Math.round(shift);
+    if (rounded === this.windowShift) return;
+    this.windowShift = rounded;
+    const transform = rounded > 0 ? `translateY(${-rounded}px)` : "";
+    screenEl.style.transform = transform;
+    // Overlays xterm positions in the same coordinate space must move with it.
+    const root = screenEl.parentElement;
+    for (const sel of [".xterm-selection", ".xterm-decoration-container"]) {
+      const overlay = root?.querySelector<HTMLElement>(sel);
+      if (overlay) overlay.style.transform = transform;
+    }
+    // The ghost text / completion popup / local echo are positioned from the
+    // screen's top-left: they cache it, so tell them the origin moved.
+    this.callbacks.onLayoutChanged?.();
+  }
+
   public scheduleFit(): void {
     if (this.resizeTimer !== null) {
       window.clearTimeout(this.resizeTimer);
@@ -1183,6 +1259,7 @@ export class OtermView {
     if (rect.width < 24 || rect.height < 24) {
       return { cols: this.term.cols, rows: this.term.rows };
     }
+    this.windowHeight = rect.height;
     const box = this.stableBoxOf(rect);
     if (this.adoptingGrid) {
       return { cols: this.term.cols, rows: this.term.rows };
@@ -1195,6 +1272,7 @@ export class OtermView {
       this.fitFontToGrid(this.term.cols);
       if (!this.gridFitsContainer()) this.callbacks.onGridUnfit?.();
       this.keepCursorVisible(box, rect);
+      this.syncWindowAnchor(rect.height);
       return { cols: this.term.cols, rows: this.term.rows };
     }
     if (this.term.options.fontSize !== this.preferredFontSize) {
@@ -1240,6 +1318,7 @@ export class OtermView {
       this.callbacks.onLayoutChanged?.();
     }
     this.keepCursorVisible(box, rect);
+    this.syncWindowAnchor(rect.height);
     return { cols, rows };
   }
 
