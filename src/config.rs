@@ -40,8 +40,8 @@ pub struct ServeArgs {
     #[arg(long, env = "OTERM_AUTH_TTL", default_value_t = 1800)]
     pub auth_ttl: u64,
 
-    /// Per-session scrollback ring buffer size in bytes (default: 100 MiB)
-    #[arg(long, env = "OTERM_RING_BUFFER_BYTES", default_value_t = 100 * 1024 * 1024)]
+    /// Per-session scrollback ring buffer size in bytes (default: 512 KiB)
+    #[arg(long, env = "OTERM_RING_BUFFER_BYTES", default_value_t = 512 * 1024)]
     pub ring_buffer_bytes: usize,
 
     /// Dedicated tmux socket name for restart-proof persistent sessions

@@ -16,7 +16,7 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-const BROADCAST_CAPACITY: usize = 512;
+const BROADCAST_CAPACITY: usize = 64;
 const PTY_READ_BUF_SIZE: usize = 16 * 1024;
 const TMUX_SESSION_PREFIX: &str = "oterm_";
 const CONTEXT_CACHE_TTL: Duration = Duration::from_millis(3000);

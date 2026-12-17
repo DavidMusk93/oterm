@@ -3,9 +3,9 @@ use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum number of structured command blocks retained per session.
-const MAX_BLOCKS_PER_SESSION: usize = 150;
-/// Maximum output bytes retained per block (512 KiB) via a rolling tail window.
-const MAX_BLOCK_OUTPUT_BYTES: usize = 512 * 1024;
+const MAX_BLOCKS_PER_SESSION: usize = 50;
+/// Maximum output bytes retained per block (64 KiB) via a rolling tail window.
+const MAX_BLOCK_OUTPUT_BYTES: usize = 64 * 1024;
 /// Maximum OSC payload length buffered while parsing a single marker.
 const MAX_OSC_LEN: usize = 4096;
 
@@ -223,6 +223,9 @@ impl BlockTracker {
                         }
                     }
                     block.output.drain(..trim_at);
+                    if block.output.capacity() > MAX_BLOCK_OUTPUT_BYTES * 2 {
+                        block.output.shrink_to(MAX_BLOCK_OUTPUT_BYTES);
+                    }
                     block.truncated = true;
                 }
             }
